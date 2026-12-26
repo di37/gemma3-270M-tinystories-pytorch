@@ -33,7 +33,7 @@ Defines the Gemma3 270M model architecture parameters.
 - Sliding attention for all other layers for efficiency
 
 **Data Type:**
-- `dtype`: "bfloat16" - Default precision for model weights and computations
+- `dtype`: "bfloat16" - Precision for computations (autocast). Weights are stored in float32 (`ptdtype` in training_config.json); see FIXES.md
 
 ### `training_config.json`
 Defines training hyperparameters and optimization settings.
@@ -41,15 +41,15 @@ Defines training hyperparameters and optimization settings.
 **Learning Rate Schedule:**
 - `learning_rate`: 1e-4 - Base learning rate
 - `warmup_steps`: 1,000 - Linear warmup period
-- `min_lr`: 5e-4 - Minimum learning rate for cosine annealing
+- `min_lr`: 1e-5 - Minimum learning rate for cosine annealing (was 5e-4, which made the LR rise; see FIXES.md)
 
 **Training Duration:**
 - `max_iters`: 150,000 - Total training iterations
 - `eval_iters`: 500 - Frequency of validation evaluation
 
 **Batch Configuration:**
-- `batch_size`: 32 - Number of sequences per batch
-- `block_size`: 128 - Sequence length for training chunks
+- `batch_size`: 8 - Number of sequences per batch (was 32; same tokens per optimizer update at block 512)
+- `block_size`: 512 - Sequence length for training chunks (was 128; see FIXES.md)
 - `gradient_accumulation_steps`: 32 - Steps before weight update
 
 **Hardware Settings:**
