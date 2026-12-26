@@ -12,7 +12,7 @@ You cannot catch reward hacking with the reward model, because it is the thing b
 
 ## The idea
 
-[`08_evaluate.py`](../08_evaluate.py) gives the SFT, PPO and GRPO models the same held-out prompts, the same random seed and the same sampling settings, and reports for each:
+[`08_evaluate.py`](../08_evaluate.py) calls `Evaluator.from_args(args).run()` ([`alignment/evaluation/evaluator.py`](../alignment/evaluation/evaluator.py)), which gives the SFT, PPO and GRPO models the same held-out prompts, the same random seed and the same sampling settings, and reports for each:
 
 | Metric | What it measures | Comes from the reward model? |
 |---|---|---|
@@ -38,26 +38,30 @@ The signature of reward hacking is a split between the columns:
 
 ### Prompts
 
-`load_eval_prompts` reads the Instruct **valid** file, never used for training, keeps only records that list required words (`require_words=True`), and drops prompts too long to leave room for `max_new_tokens`. [`config/eval_config.json`](../config/eval_config.json) asks for 200 prompts.
+Code excerpts leave out the Google-style docstrings; `...` marks where code was left out. `Evaluator._load_prompts` reads the Instruct **valid** file, never used for training, keeps only records that list required words (`require_words=True`), and drops prompts too long to leave room for `max_new_tokens`. [`config/eval_config.json`](../config/eval_config.json) asks for 200 prompts.
 
 ### Same seed for every model
 
 ```python
 @torch.no_grad()
-def respond_and_score(model, reward_model, prompts, cfg, rt):
-    torch.manual_seed(cfg["seed"])
+def respond_and_score(self, model: torch.nn.Module) -> tuple[list[list[int]], list[float]]:
+    ...
+    torch.manual_seed(self.cfg["seed"])
+    ctx = self.runtime.autocast()
     responses, scores = [], []
-    for start in range(0, len(prompts), cfg["batch_size"]):
-        chunk = prompts[start:start + cfg["batch_size"]]
-        out = generate(model, chunk, cfg["max_new_tokens"], cfg["temperature"], cfg["top_k"], ctx=rt.ctx)
+    batch_size = self.cfg["batch_size"]
+    for start in range(0, len(self.prompts), batch_size):
+        chunk = self.prompts[start:start + batch_size]
+        out = generate(model, chunk, self.cfg["max_new_tokens"], self.cfg["temperature"], self.cfg["top_k"],
+                       ctx=ctx)
         ...
 ```
 
-The random generator is reset before each model. If two models give the same probabilities, they draw the same tokens; any difference in their stories comes from the models, not from luck. Sampling uses temperature 0.8 and top-k 50, a little sharper than the RL runs (1.0).
+`Evaluator.respond_and_score` resets the random generator before each model. If two models give the same probabilities, they draw the same tokens; any difference in their stories comes from the models, not from luck. Sampling uses temperature 0.8 and top-k 50, a little sharper than the RL runs (1.0).
 
 ### The metrics
 
-[`alignment/metrics.py`](../alignment/metrics.py) `word_coverage` searches for each required word as a whole word, ignoring case:
+[`alignment/evaluation/metrics.py`](../alignment/evaluation/metrics.py) `word_coverage` searches for each required word as a whole word, ignoring case:
 
 ```python
 hits = [re.search(r"\b" + re.escape(w.lower()) + r"\b", text) is not None for w in words]
@@ -67,6 +71,8 @@ return sum(hits) / len(hits)
 Running it on a small example:
 
 ```python
+from alignment.evaluation.metrics import distinct_n, word_coverage
+
 word_coverage('The Dog ran to the ball. A hotdog was there.', ['dog', 'Ball', 'run'])   # 0.6666666666666666
 ```
 
@@ -81,7 +87,7 @@ distinct_n(['the cat the cat the cat'], 2)   # 0.4                 (2 unique pai
 
 ### Output
 
-`print_table` prints one row per model, `print_samples` prints the first `num_samples_to_print` (3) prompts with every model's story under it, and everything is saved to `eval_results.json`. A model whose checkpoint is missing is skipped with a `[skip]` line, so you can evaluate the SFT model alone before RL exists.
+`Evaluator.run` evaluates each checkpoint with `evaluate_model`, then `print_table` prints one row per model, `print_samples` prints the first `num_samples_to_print` (3) prompts with every model's story under it, and `Evaluator.save` writes everything to `eval_results.json`. A model whose checkpoint is missing is skipped with a `[skip]` line, so you can evaluate the SFT model alone before RL exists.
 
 ### Reading the samples side by side
 
@@ -118,14 +124,14 @@ EOF
 ```
 [runtime] device=mps dtype=bfloat16 (weights float32)
 [data] 16 held-out prompts from data/instruct/TinyStories-Instruct-valid.txt
-[done] sft: rm_score 0.232, word_coverage 0.021, eos_rate 0.000, mean_length 64.000, distinct_1 0.996, distinct_2 1.000
-[done] ppo: rm_score -0.329, word_coverage 0.021, eos_rate 0.000, mean_length 64.000, distinct_1 0.988, distinct_2 1.000
-[done] grpo: rm_score 0.438, word_coverage 0.021, eos_rate 0.000, mean_length 64.000, distinct_1 0.993, distinct_2 1.000
+[done] sft: rm_score 0.231, word_coverage 0.021, eos_rate 0.000, mean_length 64.000, distinct_1 0.996, distinct_2 1.000
+[done] ppo: rm_score 0.341, word_coverage 0.021, eos_rate 0.000, mean_length 64.000, distinct_1 0.991, distinct_2 1.000
+[done] grpo: rm_score 0.257, word_coverage 0.021, eos_rate 0.000, mean_length 64.000, distinct_1 0.993, distinct_2 1.000
 
 model        rm_score  word_coverage       eos_rate    mean_length     distinct_1     distinct_2
-sft             0.232          0.021          0.000         64.000          0.996          1.000
-ppo            -0.329          0.021          0.000         64.000          0.988          1.000
-grpo            0.438          0.021          0.000         64.000          0.993          1.000
+sft             0.231          0.021          0.000         64.000          0.996          1.000
+ppo             0.341          0.021          0.000         64.000          0.991          1.000
+grpo            0.257          0.021          0.000         64.000          0.993          1.000
 
 ===== sample 1 =====
 Write a story.
@@ -136,7 +142,7 @@ Story:
 --- sft:
 uncont des'llourge 1988 culp expects moraleetarill bow predator't disease Simulator ke ...
 --- ppo:
-uncont des'llourge 1988 culp expects moraleetarill bow predator't disease Simulator ke ...
+uncont des'llourge 1988 culp expects moraleeta centreMultipleAssociatedchip"""ok ...
 --- grpo:
 uncont des'llourge 1988 culp expects moraleetarill bow predator't disease Simulator ke ...
 ...
@@ -145,16 +151,16 @@ uncont des'llourge 1988 culp expects moraleetarill bow predator't disease Simula
 
 The stories are random tokens, as expected from an untrained model, and every story runs to the 64-token limit (`eos_rate 0.000`). Two lessons still carry over to your real run.
 
-**The same seed makes stories comparable.** The three models' first samples are identical, token for token: the RL runs moved the weights so little that every draw came out the same. A check script (`/private/tmp/claude-501/s/223957603998/scratchpad/g3_tutorial_runs/09-evaluation/diff_check.py`) compared all 16 responses with the SFT model's:
+**The same seed makes stories comparable.** In sample 1, the SFT and GRPO stories are identical token for token, and PPO's story starts the same way and then branches off: the RL runs moved the weights so little that most draws came out the same, until one draw differed. Samples 2 and 3 are identical for all three models. A check script (`/private/tmp/claude-501/s/223957603998/scratchpad/g3_tutorial_runs/09-evaluation/diff_check.py`) compared all 16 responses with the SFT model's:
 
 ```
-ppo: 7/16 responses identical to SFT; first differing token in the others: [30, 59, 19, 49, 55, 21, 11, 16, 21]
-   RM score differences: [0.0, 0.0, 0.0, -3.32, 0.0, -1.49, 0.0, 1.01, -0.53, -0.32, -2.89, 0.0, 0.38, -1.15, 0.0, -0.66]
-grpo: 12/16 responses identical to SFT; first differing token in the others: [44, 1, 19, 10]
-   RM score differences: [0.0, 0.0, 0.0, 1.04, -0.06, 0.0, 0.0, 1.01, 0.0, 0.0, 0.0, 1.31, 0.0, 0.0, 0.0, 0.0]
+ppo: 8/16 responses identical to SFT; first differing token in the others: [9, 46, 1, 19, 49, 2, 11, 21]
+   RM score differences: [1.98, 0.0, 0.0, -1.54, -0.06, 0.0, 0.0, 1.0, -0.53, 1.91, 0.0, 0.0, 0.91, 0.0, 0.0, -1.91]
+grpo: 13/16 responses identical to SFT; first differing token in the others: [1, 19, 49]
+   RM score differences: [0.0, 0.0, 0.0, 0.0, -0.06, 0.0, 0.0, 1.0, -0.53, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 ```
 
-**A few prompts are noise.** Once a single draw differs, the rest of that story differs, and a single story's score moved by up to 3.32. With 16 prompts, the gap between `-0.329` and `0.438` in the table comes from a handful of stories. That is why the shipped config uses 200 prompts, and why a small difference in `rm_score` on your real run means little unless the other columns and the samples agree.
+**A few prompts are noise.** Once a single draw differs, the rest of that story differs, and a single story's score moved by up to 1.98. With 16 prompts, the gaps between `0.231`, `0.341` and `0.257` in the table come from a handful of stories. That is why the shipped config uses 200 prompts, and why a small difference in `rm_score` on your real run means little unless the other columns and the samples agree.
 
 ## Experiments
 
@@ -163,8 +169,8 @@ grpo: 12/16 responses identical to SFT; first differing token in the others: [44
 ```
 model        rm_score  word_coverage       eos_rate    mean_length     distinct_1     distinct_2
 sft            -0.278          0.000          0.000         64.000          0.883          0.918
-ppo             0.323          0.000          0.000         64.000          0.892          0.929
-grpo            0.266          0.000          0.000         64.000          0.854          0.892
+ppo             0.318          0.000          0.000         64.000          0.882          0.915
+grpo           -0.311          0.000          0.000         64.000          0.876          0.917
 ```
 
 `distinct_1` fell from 0.996 to 0.883 for the SFT model: always taking the most likely token repeats itself. Evaluate RL models with the same temperature you compare them at; a change of decoding settings moves distinct-n as much as a change of model.
@@ -185,7 +191,7 @@ grpo            0.266          0.000          0.000         64.000          0.85
 Probably not. Coverage is the same, but many stories now run to the token limit without ending. The reward model seems to reward length or something correlated with it. Read the samples to confirm, then try a larger `kl_coef` or fewer steps, and look at the reward model's held-out accuracy on truncated stories (Chapter 6).
 </details>
 
-3. Why does `respond_and_score` call `torch.manual_seed` inside the function rather than once at the start of the script?
+3. Why does `Evaluator.respond_and_score` call `torch.manual_seed` inside the function rather than once at the start of the script?
 <details><summary>Answer</summary>
 
 So that every model starts sampling from the same random state. With one seed at the start, the PPO model would sample with the generator left over after the SFT model's draws, and its stories would differ from SFT's even if its weights were identical.
@@ -231,7 +237,7 @@ The last line must print `True` for CUDA and for bf16. W&B is optional: run `wan
 python -m pytest -q -p no:cacheprovider tests
 ```
 
-On this Mac: `55 passed in 33.25s`. The suite includes `test_full_alignment_pipeline_on_cpu`, which runs stages 04–08 end to end on a tiny random model. Do not start a long run until this passes on the DGX.
+On this Mac: `90 passed in 36.14s`. The suite includes `test_full_alignment_pipeline_on_cpu`, which runs stages 04–08 end to end on a tiny random model. Do not start a long run until this passes on the DGX.
 
 **3. Data (`01_data_preparation.py`).** Skip this if you copied `data/processed_datasets/`. Otherwise:
 
@@ -239,7 +245,7 @@ On this Mac: `55 passed in 33.25s`. The suite includes `test_full_alignment_pipe
 python 01_data_preparation.py
 ```
 
-It downloads TinyStories and writes `data/processed_datasets/train.bin` and `validation.bin`. It does nothing if `train.bin` already exists, so delete old files made before the end-of-text fix (FIXES.md section 3). Check the result:
+It downloads TinyStories and writes `data/processed_datasets/train.bin` and `validation.bin`. If both files already exist it prints `[data] ... already exist; delete them to prepare the data again` and does nothing, so delete old files made before the end-of-text fix (FIXES.md section 3). Check the result:
 
 ```bash
 python -c "
@@ -268,7 +274,7 @@ python 02_pre_training.py 2>&1 | tee -a pretrain.log
 
 If you prefer `nohup`: `nohup python 02_pre_training.py >> pretrain.log 2>&1 &` and follow it with `tail -f pretrain.log`. It runs 150,000 micro-batches (4,688 optimizer updates of 8 × 512 × 32 = 131,072 tokens). Every 500 micro-batches it prints `Epoch N: train loss ..., val loss ...` and the learning rate, saves `data/models/best_model_params.pt` when the validation loss improves, and then saves the full state to `data/models/training_state.pt`. The first losses should be near 10.8 (ln 50,257, the loss of uniform guessing over the vocabulary) and fall quickly. The original repository reported a final validation loss of about 2.0 for its run, made before the fixes, so treat that only as a rough reference.
 
-If the run stops for any reason, run the same command again. It prints `[resume] continuing at micro-batch N` and carries on. To start from scratch, delete `data/models/training_state.pt` first.
+If the run stops for any reason, run the same command again. It prints `[resume] continuing at micro-batch N` and carries on. To start from scratch, delete `data/models/training_state.pt` first. After the run has finished, running the command again does not train again: it prints `[resume] the run already finished all 150000 micro-batches; delete data/models/training_state.pt to start over`.
 
 **5. Check the pre-trained model (`03_inference.ipynb`).** Open the notebook in Jupyter or VS Code on the DGX (`pip install notebook` if needed) and run all cells. It loads `data/models/best_model_params.pt` and continues five story openings for 200 tokens. Expect simple, grammatical children's stories. The baseline `generate` does not stop at end-of-text, so after a story ends you may see `<|endoftext|>` followed by the start of an unrelated story; that is expected.
 
@@ -333,7 +339,7 @@ The JSONL logs appear only when W&B is not configured.
 - Evaluate every model on the same held-out prompts, with the same seed and sampling settings, so differences come from the models.
 - `rm_score` is what RL optimised, so it cannot be trusted alone; `word_coverage`, `eos_rate`, `mean_length` and `distinct_n` are measured without the reward model.
 - Reward hacking looks like `rm_score` up while coverage, endings or diversity go down; confirm it by reading the side-by-side samples.
-- Small evaluations are noisy: on the stand-in, one story's score moved by up to 3.32 when a single token changed; use the 200 shipped prompts.
+- Small evaluations are noisy: on the stand-in, one story's score moved by up to 1.98 when a single token changed; use the 200 shipped prompts.
 - On the DGX: environment, tests, 01, 02 in `tmux` (rerun to resume), the notebook check, 04, 05, an SFT-only evaluation, 06 and 07, then 08.
 - All checkpoints and logs land in `data/models/`.
 
@@ -341,7 +347,7 @@ This is the last chapter. Where you take the model next is up to you; some ideas
 
 ## Where to go next
 
-- **A KV cache for faster RL.** Sampling is about 94% of a PPO step because the baseline re-runs the whole sequence for every new token. Caching each layer's keys and values would make each new token cost one position instead of the whole sequence, and would make many more RL steps affordable. Add it in the alignment code (a cached forward next to [`alignment/hidden.py`](../alignment/hidden.py)) so the baseline model stays untouched, and test it against `generate` with greedy decoding: the outputs must match exactly.
+- **A KV cache for faster RL.** Sampling is about 94% of a PPO step because the baseline re-runs the whole sequence for every new token. Caching each layer's keys and values would make each new token cost one position instead of the whole sequence, and would make many more RL steps affordable. Add it in the alignment code (a cached version of `Gemma3Model.hidden_states` for [`alignment/rl/sampling.py`](../alignment/rl/sampling.py) `generate` to call) so the baseline model stays untouched, and test it against `generate` with greedy decoding: the outputs must match exactly.
 - **More SFT data.** SFT uses the first 20,000 records of the 2.7 GB Instruct train file. More examples, or a second epoch, should improve how well the model follows `Words:` and `Features:`; watch the SFT eval loss and the word coverage.
 - **A better reward model.** The rejected stories are synthetic (another record's story, a truncated story, a shuffled one). Add rejection types for what RL actually exploits, for example stories missing a required word, stories that never end, or repeated phrases, built from your own policy's samples. Every blind spot you close is one less way to hack.
 - **More PPO or GRPO steps.** 500 steps is a starting point. Run longer with checkpoints every 50 steps, evaluate several of them, and keep the one with the best balance of `rm_score` and the independent metrics.

@@ -14,7 +14,7 @@ PPO (Proximal Policy Optimization) is the classic algorithm for this step, the o
 
 A few words first. The **policy** is the model you are training; it starts as a copy of the SFT model. An **action** is one generated token. A **rollout** is a batch of prompts plus the responses the policy sampled for them, together with everything recorded about them at sampling time.
 
-One PPO step in [`06_ppo.py`](../06_ppo.py) does this:
+[`06_ppo.py`](../06_ppo.py) only parses the command line and calls `PPOTrainer.from_args(args).fit()`. The work happens in `PPOTrainer.train_step` in [`alignment/trainers/ppo.py`](../alignment/trainers/ppo.py), which does this once per step:
 
 1. **Pick prompts.** Take the next `batch_size` prompts from the pool.
 2. **Sample.** The policy writes a response to each prompt, stopping at `<|endoftext|>` or after `max_new_tokens`.
@@ -42,24 +42,26 @@ The update reuses a rollout that was sampled by the policy as it was before the 
 
 ### Prompts: every prompt gets a turn
 
-[`alignment/rl_setup.py`](../alignment/rl_setup.py) `load_prompts` reads `num_prompts` records from the Instruct train file, after skipping the first `prompt_skip` (40,000) records that SFT and the reward model used. It drops prompts too long to leave room for `max_new_tokens`. [`alignment/rollout.py`](../alignment/rollout.py) `select_prompts` then walks through the pool in order:
+Code excerpts in this chapter leave out the Google-style docstrings; `...` marks where one was. The PPO pieces live in four small modules: [`alignment/rl/rollout.py`](../alignment/rl/rollout.py) (prompts, packing, log-probs, scores), [`alignment/rl/sampling.py`](../alignment/rl/sampling.py) (generation), [`alignment/rl/ppo.py`](../alignment/rl/ppo.py) (the PPO maths) and [`alignment/rl/masked.py`](../alignment/rl/masked.py) (averages over response tokens). `PPOTrainer` in [`alignment/trainers/ppo.py`](../alignment/trainers/ppo.py) ties them together, and its base class `BaseTrainer` ([`alignment/trainers/base.py`](../alignment/trainers/base.py)) runs the step loop, the logging and the periodic saves that every stage shares.
+
+[`alignment/rl/setup.py`](../alignment/rl/setup.py) `load_prompts` reads `num_prompts` records from the Instruct train file, after skipping the first `prompt_skip` (40,000) records that SFT and the reward model used. It drops prompts too long to leave room for `max_new_tokens`. [`alignment/rl/rollout.py`](../alignment/rl/rollout.py) `select_prompts` then walks through the pool in order:
 
 ```python
-def select_prompts(prompts, step, batch_size):
-    """The step-th batch of prompts, cycling through the whole pool and wrapping around its end."""
+def select_prompts(prompts: list[T], step: int, batch_size: int) -> list[T]:
+    ...
     start = (step * batch_size) % len(prompts)
     return [prompts[(start + i) % len(prompts)] for i in range(batch_size)]
 ```
 
-`06_ppo.py` calls it with `step - 1`, so the first step gets prompts 0–7, the second 8–15, and so on, wrapping at the end. With the shipped 5,000 prompts and 8 per step, a 500-step run sees 4,000 different prompts and never repeats one. The test `test_select_prompts_cycles_through_the_whole_pool_with_wrap_around` checks the wrap-around.
+`PPOTrainer.train_step` calls it with `step - 1`, so the first step gets prompts 0–7, the second 8–15, and so on, wrapping at the end. With the shipped 5,000 prompts and 8 per step, a 500-step run sees 4,000 different prompts and never repeats one. The test `test_select_prompts_cycles_through_the_whole_pool_with_wrap_around` checks the wrap-around.
 
 ### Sampling: batched, to end-of-text, no KV cache
 
-[`alignment/sampling.py`](../alignment/sampling.py) `generate` samples with temperature and top-k. The baseline `Gemma3Model` has no **KV cache** (a store of each layer's keys and values for tokens already processed), so every new token re-runs the model over the whole sequence so far. That is why sampling dominates step time.
+[`alignment/rl/sampling.py`](../alignment/rl/sampling.py) `generate` samples with temperature and top-k. The baseline `Gemma3Model` has no **KV cache** (a store of each layer's keys and values for tokens already processed), so every new token re-runs the model over the whole sequence so far. That is why sampling dominates step time.
 
 Prompts have different lengths, so the batch is right-padded and each row reads the logits at its own last real position. Causal attention means a row never looks at the padding to its right, so batching does not change what a row sees. A row is finished once it samples `<|endoftext|>` (id 50256); the loop stops when every row is finished or after `max_new_tokens`. A response that hits the limit has no end-of-text token; the log's `eos` column counts how many did end.
 
-[`alignment/rollout.py`](../alignment/rollout.py) `pack` puts prompt and response into one tensor with two masks:
+[`alignment/rl/rollout.py`](../alignment/rl/rollout.py) `pack` puts prompt and response into one tensor with two masks:
 
 ```
 input_ids       [P P P R R R .]
@@ -74,7 +76,8 @@ The `action_mask` marks the positions that *produced* response tokens. Every per
 On a GPU, forward passes run under bf16 autocast, so the logits come out in bfloat16. `token_logprobs` upcasts before the log-softmax:
 
 ```python
-def token_logprobs(logits, input_ids):
+def token_logprobs(logits: torch.Tensor, input_ids: torch.Tensor) -> torch.Tensor:
+    ...
     logprobs = F.log_softmax(logits[:, :-1].float(), dim=-1)
     return logprobs.gather(-1, input_ids[:, 1:].unsqueeze(-1)).squeeze(-1)
 ```
@@ -103,27 +106,31 @@ bfloat16 has about 3 significant digits; next to 1.0 the gap between representab
 
 ### Collecting the rollout
 
-`collect_rollout` in [`06_ppo.py`](../06_ppo.py) samples, then records everything under `torch.no_grad()`:
+`PPOTrainer.collect_rollout` samples, then records everything under `torch.no_grad()`:
 
 ```python
-batch, responses, gen = sample_batch(policy.lm, prompts, sampling_settings(cfg), rt.device, rt.ctx)
+ctx = self.runtime.autocast()
+batch, responses, gen = sample_batch(self.policy.lm, prompts, sampling_settings(self.cfg),
+                                     self.runtime.device, ctx)
 ids = batch["input_ids"]
-with rt.ctx:
-    logits, values = policy(ids)
+with ctx:
+    logits, values = self.policy(ids)
 rollout = {
     **batch,
     "old_logprobs": token_logprobs(logits, ids),
     "old_values": values[:, :-1].float(),       # value of the state before each action
-    "ref_logprobs": sequence_logprobs(reference, ids, rt.ctx),
-    "scores": reward_scores(reward_model, batch, rt.ctx),
+    "ref_logprobs": sequence_logprobs(self.models.reference, ids, ctx),
+    "scores": reward_scores(self.models.reward_model, batch, ctx),
 }
 ```
+
+`self.models` is an `RLModels` ([`alignment/rl/setup.py`](../alignment/rl/setup.py)): the policy, the frozen reference and the frozen reward model, loaded together by `RLModels.load`. `self.runtime.autocast()` ([`core/runtime.py`](../core/runtime.py)) is bf16 autocast on a GPU and a no-op on the CPU.
 
 The reward model reads each sequence's last real token (`attention_mask` tells it where that is) and returns one float32 score per row.
 
 ### KL-shaped rewards
 
-[`alignment/ppo.py`](../alignment/ppo.py) `kl_shaped_rewards`:
+[`alignment/rl/ppo.py`](../alignment/rl/ppo.py) `kl_shaped_rewards`:
 
 ```python
 rewards = -kl_coef * (logprobs - ref_logprobs) * action_mask
@@ -149,6 +156,9 @@ A_t     = delta_t + gamma * lam * A_{t+1}
 Take one sequence with one prompt position and three response tokens, and run the repository's own functions:
 
 ```python
+from alignment.rl.masked import masked_whiten
+from alignment.rl.ppo import gae, kl_shaped_rewards
+
 mask = torch.tensor([[0.0, 1.0, 1.0, 1.0]])
 logp = torch.tensor([[0.0, -1.0, -2.0, -0.5]])       # policy log-probs of the sampled tokens
 ref  = torch.tensor([[0.0, -1.2, -1.5, -0.5]])       # frozen SFT model's log-probs of the same tokens
@@ -177,7 +187,7 @@ The test `test_gae_does_not_bootstrap_from_padding` checks that values at prompt
 
 ### Whitening
 
-`prepare_advantages` passes the advantages through `masked_whiten`, which shifts and scales them to mean 0 and standard deviation 1 over all response tokens in the batch. Two consequences. The size of the policy update no longer depends on the reward model's scale. And signs become relative: in the example the last token's advantage was +0.5, but it was the smallest of the three, so after whitening it is -1.25. In a real batch of 8 responses this means "better than the other tokens in this batch" is pushed up and "worse" is pushed down.
+`prepare_advantages` passes the advantages through `masked_whiten` ([`alignment/rl/masked.py`](../alignment/rl/masked.py)), which shifts and scales them to mean 0 and standard deviation 1 over all response tokens in the batch. Two consequences. The size of the policy update no longer depends on the reward model's scale. And signs become relative: in the example the last token's advantage was +0.5, but it was the smallest of the three, so after whitening it is -1.25. In a real batch of 8 responses this means "better than the other tokens in this batch" is pushed up and "worse" is pushed down.
 
 ### The clipped losses
 
@@ -213,7 +223,7 @@ With an old value of 0.0, a new value of 2.0 and a return of 1.0, the unclipped 
 
 ### ppo_epochs: reusing one rollout
 
-`ppo_update` runs `ppo_epochs` (2) full gradient steps on the same rollout. On the first pass the policy is exactly the one that sampled, so every ratio is 1.0 and nothing is clipped. On the second pass the ratios have moved and clipping can start to act. More epochs squeeze more learning out of each expensive rollout, at the cost of staler samples.
+`ppo_update` in [`alignment/rl/ppo.py`](../alignment/rl/ppo.py) runs `ppo_epochs` (2) full gradient steps on the same rollout. On the first pass the policy is exactly the one that sampled, so every ratio is 1.0 and nothing is clipped. On the second pass the ratios have moved and clipping can start to act. More epochs squeeze more learning out of each expensive rollout, at the cost of staler samples.
 
 ```python
 loss = pg_loss + cfg["vf_coef"] * v_loss
@@ -227,13 +237,15 @@ optimizer.step()
 
 ### The value head reads detached hidden states
 
-This is the most important design choice in the file. `PolicyWithValue.forward`:
+This is the most important design choice in PPO. `PolicyWithValue.forward` in [`alignment/models/policy.py`](../alignment/models/policy.py):
 
 ```python
-hidden = final_hidden(self.lm, input_ids)
+hidden = self.lm.hidden_states(input_ids)
 values = float32_head(self.value_head, hidden.detach())   # detach: critic never trains the LM
-return lm_logits(self.lm, hidden), values
+return self.lm.logits(hidden), values
 ```
+
+`Gemma3Model.hidden_states` runs the transformer up to the final RMSNorm and `Gemma3Model.logits` applies the output layer, so `forward` is exactly `logits(hidden_states(x))`. The value head is a `Linear(emb_dim, 1)` built by `scalar_head` in [`alignment/models/heads.py`](../alignment/models/heads.py), the same helper the reward model uses for its score head, and `float32_head` runs it in float32 even under autocast.
 
 One transformer pass produces both the logits and the values, but the value head sees `hidden.detach()`, so the value loss can train only the head. In another small RLHF codebase built the same way but without this detach, PPO turned the model's stories into gibberish. Here is the mechanism. The policy loss uses whitened advantages, so its gradient has the same size whatever the reward scale. The value loss is a squared error in reward units, so its gradient grows with the reward scale. When both flow into the transformer, the value loss can dominate, and the shared weights are rebuilt to predict returns instead of to predict the next word.
 
@@ -251,16 +263,17 @@ LM grad norm from 0.5 * value loss, attached : 3.5067
 LM grad norm from 0.5 * value loss, detached : 0.0000
 ```
 
-The policy loss's gradient stays at 0.55 at every scale. Without the detach, the value loss's gradient on the language model grows from 0.33 to 3.5, more than six times the policy's. With the detach it is exactly zero. The script that printed this is at `/private/tmp/claude-501/s/223957603998/scratchpad/g3_tutorial_runs/07-ppo/snippets/detach_demo.py` if you want to repeat it; it takes the run folder and a scale.
+The policy loss's gradient stays at 0.55 at every scale. Without the detach, the value loss's gradient on the language model grows from 0.33 to 3.5, more than six times the policy's. With the detach it is exactly zero. The script that printed this is at `/private/tmp/claude-501/s/223957603998/scratchpad/g3_tutorial_runs/07-ppo/snippets/detach_demo.py`. It builds a `PPOTrainer` on the stand-in files with a helper in the same folder (`rollout_setup.py`), so run it from the repository root as `PYTHONPATH=.:/private/tmp/claude-501/s/223957603998/scratchpad/g3_tutorial_runs/07-ppo/snippets .venv/bin/python /private/tmp/claude-501/s/223957603998/scratchpad/g3_tutorial_runs/07-ppo/snippets/detach_demo.py <run folder> <scale>`.
 
 The price of the detach: the value head is only a linear probe on features learned for next-word prediction, so its estimates are rougher. That is why it gets its own learning rate.
 
 ### Two gradient clips
 
-The detach keeps the value loss out of the language model's gradient, but one more path connects them: gradient clipping. `clip_grad_norm_` computes a single norm over every parameter it is given and, if that norm is above `grad_clip`, scales all of those gradients down by the same factor. With one clip over `policy.parameters()`, a large value-head gradient raises the shared norm and shrinks the language model's step, even though it never changes the step's direction. So [`alignment/ppo.py`](../alignment/ppo.py) clips the two parts separately:
+The detach keeps the value loss out of the language model's gradient, but one more path connects them: gradient clipping. `clip_grad_norm_` computes a single norm over every parameter it is given and, if that norm is above `grad_clip`, scales all of those gradients down by the same factor. With one clip over `policy.parameters()`, a large value-head gradient raises the shared norm and shrinks the language model's step, even though it never changes the step's direction. So [`alignment/rl/ppo.py`](../alignment/rl/ppo.py) clips the two parts separately:
 
 ```python
-def clip_grad_norms(policy, max_norm):
+def clip_grad_norms(policy: PolicyWithValue, max_norm: float) -> tuple[float, float]:
+    ...
     lm_norm = torch.nn.utils.clip_grad_norm_(policy.lm.parameters(), max_norm)
     value_norm = torch.nn.utils.clip_grad_norm_(policy.value_head.parameters(), max_norm)
     return float(lm_norm), float(value_norm)
@@ -277,17 +290,18 @@ score scale 20: value loss 44.6874
   LM norm after clipping  shared clip (before the fix) 0.1625   clip_grad_norms 0.5485
 ```
 
-At scale 1 the combined norm is below 1.0, so neither scheme clips anything. At scale 20 the value head's gradient (3.33) pushes the combined norm to about 3.4, and a shared clip would cut the language model's gradient from 0.55 to 0.16, about a third, for no reason the policy caused. With separate clips the language model keeps its full 0.55 and only the value head is scaled down. The test `test_value_gradient_does_not_shrink_the_lm_update` in [`tests/test_alignment_rl.py`](../tests/test_alignment_rl.py) checks this with a value loss 10,000 times larger than the policy loss. The script is `/private/tmp/claude-501/s/223957603998/scratchpad/g3_tutorial_runs/07-ppo/snippets/clip_demo2.py`; it takes the run folder and a scale.
+At scale 1 the combined norm is below 1.0, so neither scheme clips anything. At scale 20 the value head's gradient (3.33) pushes the combined norm to about 3.4, and a shared clip would cut the language model's gradient from 0.55 to 0.16, about a third, for no reason the policy caused. With separate clips the language model keeps its full 0.55 and only the value head is scaled down. The test `test_value_gradient_does_not_shrink_the_lm_update` in [`tests/test_alignment_rl.py`](../tests/test_alignment_rl.py) checks this with a value loss 10,000 times larger than the policy loss. The script is `/private/tmp/claude-501/s/223957603998/scratchpad/g3_tutorial_runs/07-ppo/snippets/clip_demo2.py`; run it like `detach_demo.py`.
 
 ### Two learning rates
 
-The optimizer in `06_ppo.py` has two parameter groups:
+`PPOTrainer.setup_optimization` gives the optimizer two parameter groups:
 
 ```python
-optimizer = torch.optim.AdamW([{"params": policy.lm.parameters(), "lr": cfg["learning_rate"]},
-                               {"params": policy.value_head.parameters(), "lr": cfg["value_lr"]}],
-                              betas=(0.9, 0.95), weight_decay=0.0)
+self.optimizer = self.adamw([{"params": self.policy.lm.parameters(), "lr": self.cfg["learning_rate"]},
+                             {"params": self.policy.value_head.parameters(), "lr": self.cfg["value_lr"]}])
 ```
+
+`BaseTrainer.adamw` builds the AdamW optimizer every stage uses; for PPO it has betas (0.9, 0.95) and no weight decay.
 
 The language model moves at 2e-6: it is already good, and RL steps must be tiny. The value head starts from random weights and has to catch up quickly, so it gets 1e-4, fifty times more.
 
@@ -338,15 +352,15 @@ Now five PPO steps on 50 prompts:
 [runtime] device=mps dtype=bfloat16 (weights float32)
 [data] 50 prompts from data/instruct/TinyStories-Instruct-train.txt (skip 40000)
 [logger] W&B not configured; logging to .../g3_tutorial_runs/07-ppo/ppo_log.jsonl
-step 1/5 | reward +0.405 | kl 0.000 | policy_loss -0.0001 | value_loss 0.6653 | clipfrac 0.000 | len 64 | eos 0.00 | gen 562 tokens/s | 1.0s/step
-step 2/5 | reward -0.412 | kl -0.005 | policy_loss -0.0001 | value_loss 0.5956 | clipfrac 0.000 | len 64 | eos 0.00 | gen 793 tokens/s | 0.7s/step
-step 3/5 | reward +0.344 | kl -0.000 | policy_loss -0.0000 | value_loss 0.6791 | clipfrac 0.000 | len 64 | eos 0.00 | gen 635 tokens/s | 0.9s/step
-step 4/5 | reward +0.063 | kl 0.003 | policy_loss +0.0001 | value_loss 0.6654 | clipfrac 0.000 | len 64 | eos 0.00 | gen 705 tokens/s | 0.8s/step
-step 5/5 | reward -0.314 | kl -0.010 | policy_loss -0.0000 | value_loss 0.7129 | clipfrac 0.000 | len 64 | eos 0.00 | gen 713 tokens/s | 0.9s/step
+step 1/5 | reward +0.404 | kl 0.000 | policy_loss -0.0002 | value_loss 0.6653 | clipfrac 0.000 | len 64 | eos 0.00 | gen 542 tokens/s | 1.1s/step
+step 2/5 | reward -0.412 | kl -0.009 | policy_loss -0.0001 | value_loss 0.5956 | clipfrac 0.000 | len 64 | eos 0.00 | gen 727 tokens/s | 0.8s/step
+step 3/5 | reward +0.635 | kl 0.001 | policy_loss +0.0000 | value_loss 0.6980 | clipfrac 0.000 | len 64 | eos 0.00 | gen 792 tokens/s | 0.7s/step
+step 4/5 | reward +1.052 | kl 0.010 | policy_loss +0.0000 | value_loss 0.7898 | clipfrac 0.000 | len 64 | eos 0.00 | gen 744 tokens/s | 0.8s/step
+step 5/5 | reward -0.455 | kl -0.002 | policy_loss -0.0001 | value_loss 0.7052 | clipfrac 0.000 | len 64 | eos 0.00 | gen 532 tokens/s | 1.1s/step
 [saved] .../g3_tutorial_runs/07-ppo/ppo_policy.pt at step 5
 ```
 
-The whole command took about 10 seconds. Chapter 9 evaluates the `ppo_policy.pt` it saved.
+The whole command took about 10 seconds. Chapter 9 evaluates the `ppo_policy.pt` it saved. If you repeat the SFT and reward-model commands on the Apple GPU, expect slightly different numbers from step 1 on: training on `mps` is not bit-for-bit repeatable, and in sampling a tiny weight difference can change which token is drawn. Given the same input files, the PPO run itself repeated exactly.
 
 ### Reading the columns
 
@@ -370,8 +384,8 @@ Now read the stand-in's log with that table. Step 1 has `kl 0.000` because the p
 
 Each experiment below is a five-step stand-in run like the one above, with one value changed in a copy of `$R/config/ppo_config.json`. The copies were made with the same `json` approach as above and run with `--max_steps 5 --limit 50 --device mps`. The stand-in's numbers mean nothing in themselves; what matters is which column reacts.
 
-1. **Turn off the KL penalty** (`"kl_coef": 0.0`). The `kl` column is still logged, because it is measured, not optimised. In the JSONL log, `mean_token_reward` becomes exactly the score spread over the tokens: at step 4 the reward was 1.2602 and `mean_token_reward` 0.01969, which is 1.2602 / 64. On a real model, a long run without the penalty is how reward hacking starts (Chapter 9).
-2. **Bigger steps** (`"ppo_epochs": 4`, `"learning_rate": 1e-4`). On the stand-in, `clipfrac` still stayed at 0.000, but `kl` reached 0.041 at step 4 and 0.065 at step 5 (against 0.003 and -0.010 in the shipped run), and `policy_loss` moved to between -0.005 and -0.012 on every step. The later epochs push the ratios in the direction of the advantages, so the surrogate drops below zero. On the full model, watch for `clipfrac` rising as well.
+1. **Turn off the KL penalty** (`"kl_coef": 0.0`). The `kl` column is still logged, because it is measured, not optimised. In the JSONL log, `mean_token_reward` becomes exactly the score spread over the tokens: at step 4 the reward was 0.9478 and `mean_token_reward` 0.01481, which is 0.9478 / 64. On a real model, a long run without the penalty is how reward hacking starts (Chapter 9).
+2. **Bigger steps** (`"ppo_epochs": 4`, `"learning_rate": 1e-4`). On the stand-in, `clipfrac` still stayed at 0.000, but `kl` reached 0.030 at step 4 and 0.049 at step 5 (against 0.010 and -0.002 in the shipped run), and `policy_loss` moved to between -0.005 and -0.012 on every step. The later epochs push the ratios in the direction of the advantages, so the surrogate drops below zero. On the full model, watch for `clipfrac` rising as well.
 3. **Repeat the detach experiment** with `detach_demo.py` at scales 1, 5 and 20. Only the "attached" line grows (0.33, 0.94, 3.51 in the runs for this chapter); the policy's line stays at 0.55.
 
 ## Exercises

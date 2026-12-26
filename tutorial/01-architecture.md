@@ -10,7 +10,7 @@ Every later stage trains or samples this one network. Pre-training fits its weig
 
 ## The idea
 
-A decoder-only transformer turns a sequence of token ids into, at every position, a score for every possible next token. Gemma 3 follows that recipe with a few choices of its own. This is the path one batch takes through [`architecture/gemma3.py`](../architecture/gemma3.py) (`Gemma3Model.forward`):
+A decoder-only transformer turns a sequence of token ids into, at every position, a score for every possible next token. Gemma 3 follows that recipe with a few choices of its own. This is the path one batch takes through [`architecture/gemma3.py`](../architecture/gemma3.py) (`Gemma3Model`). The model splits it in two public steps: `hidden_states(input_ids)` runs everything up to and including the final norm, and `logits(hidden)` applies the output head; `forward` is `logits(hidden_states(x))` plus an optional loss.
 
 ```
 token ids (B, T)
@@ -73,8 +73,11 @@ y = x / sqrt(mean(x²) + eps) * (1 + w)
 In words: rescale each position's vector to RMS 1, then let each channel grow or shrink. Unlike LayerNorm, it does not subtract the mean and has no bias. Two Gemma details:
 
 ```python
-self.scale = nn.Parameter(torch.zeros(emb_dim))      # stored as w, used as (1 + w)
+# Gemma3 stores zero-centered weights and uses (1 + weight) during forward
+self.scale = nn.Parameter(torch.zeros(emb_dim))
 ...
+# Match HF Gemma3: compute norm in float32, then scale by (1 + w)
+input_dtype = x.dtype
 x_f = x.float()
 var = x_f.pow(2).mean(dim=-1, keepdim=True)
 x_norm = x_f * torch.rsqrt(var + self.eps)
@@ -90,15 +93,15 @@ Attention by itself does not know token order. Rotary position embeddings (RoPE)
 ```python
 inv_freq = 1.0 / (theta_base ** (torch.arange(0, head_dim, 2, dtype=dtype)[: (head_dim // 2)].float() / head_dim))
 positions = torch.arange(context_length, dtype=dtype)
-angles = positions[:, None] * inv_freq[None, :]          # (context_length, head_dim // 2)
-angles = torch.cat([angles, angles], dim=1)              # (context_length, head_dim)
+angles = positions[:, None] * inv_freq[None, :]  # Shape: (context_length, head_dim // 2)
+angles = torch.cat([angles, angles], dim=1)  # Shape: (context_length, head_dim)
 ```
 
 Pair `i` turns by `inv_freq[i]` radians per position. The first pair turns 1 radian per token (fine-grained, near positions), the last turns very slowly (coarse, far positions). `apply_rope` uses the rotate-half layout: channel `i` is paired with channel `i + head_dim/2`, not with its neighbour `i + 1`.
 
 ```python
-x1 = x[..., : head_dim // 2]
-x2 = x[..., head_dim // 2 :]
+x1 = x[..., : head_dim // 2]  # First half
+x2 = x[..., head_dim // 2 :]  # Second half
 rotated = torch.cat((-x2, x1), dim=-1)
 x_rotated = (x * cos) + (rotated * sin)
 ```
@@ -109,12 +112,12 @@ For each pair this is the 2D rotation (x1, x2) -> (x1 cos - x2 sin, x2 cos + x1 
 
 ### Attention: multi-query, QK-norm and the query scalar
 
-[`block/attention.py`](../block/attention.py) (`GroupedQueryAttention`) is grouped-query attention (GQA): `num_heads` query heads share `num_kv_groups` key/value heads. With `n_kv_groups = 1` every query head reads the same single key and value head, a special case called multi-query attention (MQA). The projections show it:
+[`block/attention.py`](../block/attention.py) (`GroupedQueryAttention`) is grouped-query attention (GQA): `num_heads` query heads share `num_kv_groups` key/value heads. With `n_kv_groups = 1` every query head reads the same single key and value head, a special case called multi-query attention (MQA). The projections show it: queries map 640 to 4 x 256 = 1,024 numbers, keys and values map 640 to 1 x 256:
 
 ```python
-self.W_query = nn.Linear(d_in, self.d_out, bias=False, dtype=dtype)                 # 640 -> 4 x 256
-self.W_key = nn.Linear(d_in, num_kv_groups * head_dim, bias=False, dtype=dtype)     # 640 -> 1 x 256
-self.W_value = nn.Linear(d_in, num_kv_groups * head_dim, bias=False, dtype=dtype)   # 640 -> 1 x 256
+self.W_query = nn.Linear(d_in, self.d_out, bias=False, dtype=dtype)
+self.W_key = nn.Linear(d_in, num_kv_groups * head_dim, bias=False, dtype=dtype)
+self.W_value = nn.Linear(d_in, num_kv_groups * head_dim, bias=False, dtype=dtype)
 ```
 
 The forward pass, in order:
@@ -170,37 +173,43 @@ return self.fc3(x)
 
 ### Final norm and the untied output head
 
-After the last block, `final_norm` rescales the stream and `out_head`, a `Linear(640, 50257, bias=False)`, turns each position into logits. With targets, `forward` also returns the mean cross-entropy over all positions. `out_head` has its own weights, separate from `tok_emb`. Official Gemma ties them (one matrix for both); your implementation keeps them untied, which costs 32.2M extra parameters.
+After the last block, `final_norm` rescales the stream and `out_head`, a `Linear(640, 50257, bias=False)`, turns each position into logits. In code these are the two steps `hidden_states` (ending with `return self.final_norm(x)`) and `logits` (`return self.out_head(hidden.to(self.cfg["dtype"]))`). With targets, `forward` also returns the mean cross-entropy over all positions. The split exists so later stages can reuse the trunk: the reward model (Chapter 6) and the PPO value head (Chapter 7) read `hidden_states` and put their own small head on top. `out_head` has its own weights, separate from `tok_emb`. Official Gemma ties them (one matrix for both); your implementation keeps them untied, which costs 32.2M extra parameters.
 
 ### generate()
 
 `Gemma3Model.generate` is a plain sampling loop:
 
 ```python
-logits, _ = self(idx_cond)                       # the whole sequence, every step
-logits = logits[:, -1, :] / temperature
-if top_k is not None:
-    v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
-    logits[logits < v[:, [-1]]] = float("-inf")
-probs = F.softmax(logits, dim=-1)
-idx_next = torch.multinomial(probs, num_samples=1)
+ctx_len = self.cfg["context_length"]
+finished = torch.zeros(idx.size(0), dtype=torch.bool, device=idx.device)
+for _ in range(max_new_tokens):
+    idx_cond = idx if idx.size(1) <= ctx_len else idx[:, -ctx_len:]
+    logits, _ = self(idx_cond)  # targets=None by default
+    idx_next = sample_next(logits[:, -1, :], temperature, top_k).unsqueeze(1)
+    idx = torch.cat((idx, idx_next), dim=1)
+    if eos_id is not None:
+        finished = finished | (idx_next.squeeze(1) == eos_id)
+        if bool(finished.all()):
+            break
+return idx
 ```
 
-Three limits matter later. There is no KV cache, so each new token re-runs the full sequence. It never stops at `<|endoftext|>`; it always produces `max_new_tokens`. And it divides by `temperature`, so `temperature=0` (greedy decoding) breaks it. The alignment stages leave this method untouched and use `generate` in [`alignment/sampling.py`](../alignment/sampling.py) instead, which stops each row at end-of-text, treats `temperature=0` as argmax, and batches prompts of different lengths.
+`sample_next` lives in [`core/sampling.py`](../core/sampling.py) and is shared with the alignment code. With `temperature=0` it takes the argmax (greedy decoding); otherwise it divides the logits by the temperature, optionally keeps only the `top_k` best, and draws from the softmax. With `eos_id` set, the loop stops once every row has produced that id; rows that finish early keep sampling until the last one does. With the default arguments (`temperature=1.0`, no `eos_id`) it samples exactly as your original loop did.
+
+One limit matters later: there is no KV cache, so each new token re-runs the full sequence. The alignment stages sample through `generate` in [`alignment/rl/sampling.py`](../alignment/rl/sampling.py) instead, which batches prompts of different lengths by right-padding them, stops each row at end-of-text on its own, samples in float32, and returns only the new tokens.
 
 ## Run it
 
 Run these from the repository root; each one is a script piped into `.venv/bin/python -`.
 
-**Build the full model and count parameters.** `torch.device("meta")` creates tensors with shapes but no memory, so this is instant. Note the dtype override: `model_config.json` stores `"dtype": "bfloat16"` as a string, and the model needs a `torch.dtype`. Every script replaces it with `torch.float32` (fix 1 in FIXES.md).
+**Build the full model and count parameters.** `torch.device("meta")` creates tensors with shapes but no memory, so this is instant. Note the dtype override: `model_config.json` stores `"dtype": "bfloat16"` as a string, and the model needs a `torch.dtype`. `load_model_config(dtype=torch.float32)` from [`core/config.py`](../core/config.py) (re-exported by `architecture`) reads the file into a new dict and replaces that entry; every script builds the model with float32 weights (fix 1 in FIXES.md).
 
 ```bash
 .venv/bin/python - <<'EOF'
 import torch
-from architecture.model_config import model_config
-from architecture.gemma3 import Gemma3Model
+from architecture import Gemma3Model, load_model_config
 
-cfg = {**model_config, "dtype": torch.float32}
+cfg = load_model_config(dtype=torch.float32)
 with torch.device("meta"):          # shapes only, no memory, no random init cost
     model = Gemma3Model(cfg)
 
@@ -236,11 +245,10 @@ Per block, the shapes are:
 ```bash
 .venv/bin/python - <<'EOF'
 import torch
-from architecture.model_config import model_config
-from architecture.gemma3 import Gemma3Model
+from architecture import Gemma3Model, load_model_config
 
 with torch.device("meta"):
-    model = Gemma3Model({**model_config, "dtype": torch.float32})
+    model = Gemma3Model(load_model_config(dtype=torch.float32))
 for name, p in model.blocks[0].named_parameters():
     print(f"{name:36s} {tuple(p.shape)}")
 EOF
@@ -267,38 +275,38 @@ post_feedforward_layernorm.scale     (640,)
 ```bash
 .venv/bin/python - <<'EOF'
 import math, torch
-from architecture.model_config import model_config
-from architecture.gemma3 import Gemma3Model
+from architecture import Gemma3Model, load_model_config
 
 torch.manual_seed(123)
-model = Gemma3Model({**model_config, "dtype": torch.float32}).to("mps").eval()
+model = Gemma3Model(load_model_config(dtype=torch.float32)).to("mps").eval()
 x = torch.randint(0, 50257, (2, 512), device="mps")
 y = torch.randint(0, 50257, (2, 512), device="mps")
 with torch.no_grad(), torch.autocast(device_type="mps", dtype=torch.bfloat16):
+    hidden = model.hidden_states(x)
     logits, loss = model(x, y)
-print("weights dtype:", model.out_head.weight.dtype, "| logits:", tuple(logits.shape), logits.dtype)
+print("weights dtype:", model.out_head.weight.dtype, "| hidden:", tuple(hidden.shape), "| logits:", tuple(logits.shape), logits.dtype)
 print(f"loss at init: {loss.item():.2f}   (uniform guess would be ln(50257) = {math.log(50257):.2f})")
 EOF
 ```
 
 ```
-weights dtype: torch.float32 | logits: (2, 512, 50257) torch.bfloat16
+weights dtype: torch.float32 | hidden: (2, 512, 640) | logits: (2, 512, 50257) torch.bfloat16
 loss at init: 10.99   (uniform guess would be ln(50257) = 10.82)
 ```
 
-An untrained model is close to a uniform guess over 50,257 tokens. Chapter 3's pre-training starts from about this number. Weights stay float32 while autocast produces bfloat16 logits.
+`hidden_states` returns 640 numbers per position; `logits` turns them into 50,257. An untrained model is close to a uniform guess over 50,257 tokens. Chapter 3's pre-training starts from about this number. Weights stay float32 while autocast produces bfloat16 logits.
 
 ## Experiments
 
 These experiments use tiny configs, so they run in about a second on the CPU, plus the full config on the `meta` device where only shapes matter.
 
-**1. Print the masks, and try the baseline generate().** A 2-layer model with a window of 4:
+**1. Print the masks, and try generate().** A 2-layer model with a window of 4:
 
 ```bash
 .venv/bin/python - <<'EOF'
 import torch
-from architecture.gemma3 import Gemma3Model
-from alignment.sampling import generate as safe_generate
+from architecture import Gemma3Model
+from alignment.rl.sampling import generate as batched_generate
 
 tiny = dict(vocab_size=100, context_length=64, emb_dim=32, n_heads=4, n_layers=2, hidden_dim=64,
             head_dim=8, qk_norm=True, n_kv_groups=1, rope_local_base=1e4, rope_base=1e6, sliding_window=4,
@@ -312,12 +320,11 @@ print("mask_local  (1 = blocked)\n", mask_local.int())
 print("tokens each row may see, local:", (~mask_local).sum(dim=1).tolist())
 
 prompt = torch.tensor([[1, 2, 3]])
-print("baseline generate, T=1.0:", model.generate(prompt, max_new_tokens=5).tolist())
-try:
-    model.generate(prompt, max_new_tokens=5, temperature=0.0)
-except RuntimeError as err:
-    print("baseline generate, T=0:  RuntimeError:", str(err).splitlines()[0])
-print("alignment/sampling.py, T=0:", safe_generate(model, [[1, 2, 3]], max_new_tokens=5, temperature=0))
+print("generate, T=1.0:          ", model.generate(prompt, max_new_tokens=5).tolist())
+print("generate, T=0 (greedy):   ", model.generate(prompt, max_new_tokens=5, temperature=0).tolist())
+greedy = model.generate(prompt, max_new_tokens=5, temperature=0)[0, 3:].tolist()
+print("generate, T=0, eos_id=%d: " % greedy[1], model.generate(prompt, max_new_tokens=5, temperature=0, eos_id=greedy[1]).tolist())
+print("alignment batched, T=0:   ", batched_generate(model, [[1, 2, 3]], max_new_tokens=5, temperature=0))
 EOF
 ```
 
@@ -341,19 +348,20 @@ mask_local  (1 = blocked)
         [1, 1, 1, 0, 0, 0, 0, 1],
         [1, 1, 1, 1, 0, 0, 0, 0]], dtype=torch.int32)
 tokens each row may see, local: [1, 2, 3, 4, 4, 4, 4, 4]
-baseline generate, T=1.0: [[1, 2, 3, 48, 80, 50, 90, 44]]
-baseline generate, T=0:  RuntimeError: probability tensor contains either `inf`, `nan` or element < 0
-alignment/sampling.py, T=0: [[61, 94, 43, 32, 91]]
+generate, T=1.0:           [[1, 2, 3, 48, 80, 50, 90, 44]]
+generate, T=0 (greedy):    [[1, 2, 3, 61, 94, 43, 32, 91]]
+generate, T=0, eos_id=94:  [[1, 2, 3, 61, 94]]
+alignment batched, T=0:    [[61, 94, 43, 32, 91]]
 ```
 
-The masks match the ASCII drawings in `_create_masks`: from row 4 on, a local row sees exactly 4 positions. The last three lines are experiment 6.
+The masks match the ASCII drawings in `_create_masks`: from row 4 on, a local row sees exactly 4 positions. The last four lines are experiment 6.
 
 **2. Check causality and the sliding window by behaviour, not by reading the mask.** Change one input token, run the model twice, and list the output positions whose logits moved:
 
 ```bash
 .venv/bin/python - <<'EOF'
 import torch
-from architecture.gemma3 import Gemma3Model
+from architecture import Gemma3Model
 
 def tiny(layer_types):
     return {
@@ -401,11 +409,10 @@ One sliding layer lets token 0 reach 4 positions. Two stacked sliding layers rea
 ```bash
 .venv/bin/python - <<'EOF'
 import torch
-from architecture.model_config import model_config
-from architecture.gemma3 import Gemma3Model
+from architecture import Gemma3Model, load_model_config
 
 with torch.device("meta"):
-    model = Gemma3Model({**model_config, "dtype": torch.float32})
+    model = Gemma3Model(load_model_config(dtype=torch.float32))
 for seq_len in (128, 512, 640):
     g, l = model._create_masks(seq_len, "cpu")
     print(f"seq_len {seq_len}: local mask == global mask? {torch.equal(g, l)}; "
@@ -466,6 +473,7 @@ The norm brings every vector to RMS 1 and hands back bfloat16. The same query an
 
 ```bash
 .venv/bin/python - <<'EOF'
+# KV cache size per sequence: 2 tensors (K and V) x kv heads x head_dim x layers x tokens x bytes
 layers, head_dim, bytes_bf16 = 18, 256, 2
 for name, kv_heads in (("MQA (n_kv_groups=1)", 1), ("MHA (4 kv heads)", 4)):
     per_token = 2 * kv_heads * head_dim * layers * bytes_bf16
@@ -486,12 +494,11 @@ Sharing one key/value head cuts the cache by 4x, per sequence. It also saves wei
 ```bash
 .venv/bin/python - <<'EOF'
 import torch
-from architecture.model_config import model_config
-from architecture.gemma3 import Gemma3Model
+from architecture import Gemma3Model, load_model_config
 
 for groups in (1, 4):
     with torch.device("meta"):
-        m = Gemma3Model({**model_config, "dtype": torch.float32, "n_kv_groups": groups})
+        m = Gemma3Model({**load_model_config(dtype=torch.float32), "n_kv_groups": groups})
     att = sum(p.numel() for n, p in m.named_parameters() if ".att.W_" in n or ".att.out_proj" in n)
     total = sum(p.numel() for p in m.parameters())
     print(f"n_kv_groups={groups}: attention projections {att:,d}, total {total:,d}")
@@ -503,21 +510,21 @@ n_kv_groups=1: attention projections 29,491,200, total 164,654,976
 n_kv_groups=4: attention projections 47,185,920, total 182,349,696
 ```
 
-**6. The baseline generate() and temperature 0.** Look at the last three lines of experiment 1. Dividing logits by zero gives infinities, softmax turns them into NaN, and `torch.multinomial` refuses. `alignment.sampling.generate` takes the argmax instead and returns only the new tokens (it would also stop at token 50256, which this 100-token vocabulary cannot produce).
+**6. generate(): sampling, greedy and early stop.** Look at the last four lines of experiment 1. `temperature=1.0` samples. `temperature=0` is greedy, so it always gives the same tokens (61, 94, ...). With `eos_id` set to the second greedy token (94, standing in for `<|endoftext|>` in this 100-token toy vocabulary), generation stops right after producing it. The alignment sampler, given the same greedy setting, returns the same five new tokens without the prompt; its own `eos_id` is 50256, which this vocabulary cannot produce.
 
 ## Exercises
 
 1. How many parameters would the model have if `out_head` shared its weight with `tok_emb` (tied embeddings)?
 2. A stack of five sliding layers with window 512 sits before the first global layer. How far back can information reach by the end of layer 5? Use experiment 2 to find the rule.
 3. The attention scale is `query_pre_attn_scalar ** -0.5`. What is it in this config, and what would it be if you changed `head_dim` to 128 but left `query_pre_attn_scalar` at 256?
-4. `Gemma3Model(model_config)` with the config loaded straight from JSON fails. Why, and what does every script do about it?
+4. `Gemma3Model(load_model_config())`, with the config exactly as stored in the JSON file, fails. Why, and what does every script do about it?
 
 <details><summary>Answer</summary>
 
 1. 164,654,976 - 32,164,480 = 132,490,496.
 2. One sliding layer reaches w positions (itself and w - 1 back); each extra layer adds w - 1 more. Experiment 2 shows 4 and then 7 for w = 4, so L layers reach L(w - 1) + 1 positions: 5 x 511 + 1 = 2,556.
 3. 256 ** -0.5 = 1/16 = 0.0625 in both cases. `GroupedQueryAttention.__init__` uses `head_dim ** -0.5` only when `query_pre_attn_scalar` is `None`; with `head_dim` 128 that fallback would have been about 0.088.
-4. The JSON stores `"dtype": "bfloat16"`, a string, and `nn.Embedding` needs a `torch.dtype`: `TypeError: empty(): argument 'dtype' must be torch.dtype, not str`. `02_pre_training.py` sets it to `param_dtype` (float32), and the alignment code's `build_lm` sets `torch.float32`.
+4. The JSON stores `"dtype": "bfloat16"`, a string, and `nn.Embedding` needs a `torch.dtype`: `TypeError: empty(): argument 'dtype' must be torch.dtype, not str`. `PreTrainer.from_config` in [`training/pre_trainer.py`](../training/pre_trainer.py) builds the model with `{**model_config, "dtype": runtime.param_dtype}` (float32), and the alignment code's `build_lm` in [`alignment/models/checkpoints.py`](../alignment/models/checkpoints.py) also uses float32. In your own snippets, call `load_model_config(dtype=torch.float32)`.
 
 </details>
 
@@ -530,12 +537,12 @@ Everything in this chapter runs on the Mac in seconds; only the full-size forwar
 
 ## Recap
 
-- Token ids are embedded, scaled by sqrt(640), passed through 18 blocks, normalised and projected to 50,257 logits by an untied `out_head`.
+- Token ids are embedded, scaled by sqrt(640), passed through 18 blocks and normalised (`hidden_states`), then projected to 50,257 logits by an untied `out_head` (`logits`); later stages reuse `hidden_states` for their own heads.
 - RMSNorm rescales each vector to RMS 1, runs in float32 and uses a `(1 + w)` gain that starts at zero.
 - RoPE rotates query/key channel pairs in the rotate-half layout; local layers use base 10,000 and global layers 1,000,000.
 - Attention has 4 query heads and 1 shared key/value head (MQA), QK-norm, and a 1/16 score scale.
 - Five sliding-window layers (512) alternate with one global layer, three times; at `block_size` 512 the window blocks nothing.
 - Each block has sandwich norms and a GeGLU feed-forward that holds 43% of the 164.7M parameters.
-- The baseline `generate()` has no KV cache, no end-of-text stop and fails at temperature 0; the alignment code uses `alignment/sampling.py`.
+- `generate()` samples with `core/sampling.py: sample_next` (temperature 0 = greedy) and can stop at an `eos_id`, but has no KV cache; the alignment stages use the batched sampler in `alignment/rl/sampling.py`.
 
 Next: [Chapter 2 — Preparing TinyStories](02-data.md).

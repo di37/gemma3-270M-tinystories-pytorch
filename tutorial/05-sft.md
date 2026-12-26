@@ -39,7 +39,7 @@ Story:
 Sara and Ben were playing in the park. They liked to climb the big oak tree and pretend they were birds. ...
 ```
 
-The parser, `parse_record` in [`alignment/instruct.py`](../alignment/instruct.py), handles all of this:
+The parser, `parse_record` in [`alignment/data/instruct.py`](../alignment/data/instruct.py), handles all of this:
 
 - Any line that starts with a known header (`Features`, `Words`, `Summary`, `Random sentence`, `Story`) begins a new field, so a `Summary:` after the story ends the story instead of becoming part of it.
 - The story may start on the `Story:` line itself or on later lines; blank lines and paragraph breaks inside the story are kept.
@@ -51,7 +51,7 @@ Here are two real records after parsing, and the prompt built from the first one
 
 ```bash
 .venv/bin/python - <<'EOF'
-from alignment.instruct import load_records, format_prompt, format_response
+from alignment.data.instruct import load_records, format_prompt, format_response
 
 path = "data/instruct/TinyStories-Instruct-train.txt"
 quake = load_records(path, skip=8941, limit=1)[0]   # the 8,942nd record
@@ -97,7 +97,7 @@ One trap: the tokenizer's `encode_ordinary` treats the text `<|endoftext|>` as o
 
 ```bash
 .venv/bin/python - <<'EOF'
-from alignment.instruct import encode_response, get_tokenizer
+from alignment.data.instruct import encode_response, get_tokenizer
 
 enc = get_tokenizer()
 print(enc.encode_ordinary("<|endoftext|>"))      # the literal text, split into 7 ordinary pieces
@@ -118,8 +118,8 @@ Here is a real batch of two examples (records 8,941 and 5,437), collated the way
 
 ```bash
 .venv/bin/python - <<'EOF'
-from alignment.instruct import get_tokenizer, load_records
-from alignment.sft_data import collate_sft, encode_examples
+from alignment.data.instruct import get_tokenizer, load_records
+from alignment.data.sft import collate_sft, encode_examples
 
 enc = get_tokenizer()
 path = "data/instruct/TinyStories-Instruct-train.txt"
@@ -162,7 +162,7 @@ The loss then shifts by one, as in pre-training: the logits at position t predic
 
 ### Why pad with end-of-text, and why mask by position
 
-GPT-2's tokenizer has no padding token, so the repo pads with the end-of-text id, 50256 (`PAD_ID = EOS_ID` in [`alignment/instruct.py`](../alignment/instruct.py)). That is safe for the model: padding sits on the right, and causal attention means no real token ever looks at a later position, so a real token never sees the padding.
+GPT-2's tokenizer has no padding token, so the repo pads with the end-of-text id, 50256 (`PAD_ID = EOS_ID` in [`alignment/data/instruct.py`](../alignment/data/instruct.py)). That is safe for the model: padding sits on the right, and causal attention means no real token ever looks at a later position, so a real token never sees the padding.
 
 It is not safe for masking by token id. Row 1 above has id 50256 at positions 88, 89, 90 and 91; only the first is a real end-of-text. If you masked "every 50256", you would also mask the real end-of-text, and the model would never learn to stop. So the labels are built from positions: `build_sft_example` writes `-100` for the first `len(prompt)` positions, and `collate_sft` writes `-100` for every position past the example's own length. Exercise 3 shows what masking by id would lose.
 
@@ -195,25 +195,30 @@ The loop is a plain PyTorch loop, the same shape as pre-training but smaller:
 
 ## Code tour
 
-[`alignment/instruct.py`](../alignment/instruct.py) holds everything about the dataset: `parse_record` and `iter_records` (described above), `load_records` (slices), `format_prompt` and `format_response` (the template), and `encode_prompt` and `encode_response` (token ids). `data_file` downloads the standard files from Hugging Face if they are missing and stops with an error for any other missing path.
+[`alignment/data/instruct.py`](../alignment/data/instruct.py) holds everything about the dataset: `parse_record` and `iter_records` (described above), `load_records` (slices), `format_prompt` and `format_response` (the template), and `encode_prompt` and `encode_response` (token ids). `data_file` downloads the standard files from Hugging Face if they are missing and stops with an error for any other missing path.
 
-[`alignment/sft_data.py`](../alignment/sft_data.py) turns records into training tensors. `build_sft_example` makes `(input_ids, labels)` or returns `None` for an over-long example. `encode_examples` applies it to a list of records and reports how many were dropped. `collate_sft` right-pads a batch, and `iterate_batches` yields shuffled batches. The loss is short:
+[`alignment/data/sft.py`](../alignment/data/sft.py) turns records into training tensors. `build_sft_example` makes `(input_ids, labels)` or returns `None` for an over-long example. `encode_examples` applies it to a list of records and reports how many were dropped. `collate_sft` right-pads a batch, `iterate_batches` yields shuffled batches, and `count_response_tokens` counts the positions the loss averages over. The loss is short (its docstring is left out here):
 
 ```python
-def sft_loss(logits, labels):
+def sft_loss(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
     shifted_logits = logits[:, :-1].float()
     shifted_labels = labels[:, 1:]
     return F.cross_entropy(shifted_logits.reshape(-1, shifted_logits.size(-1)), shifted_labels.reshape(-1),
                            ignore_index=IGNORE_INDEX)
 ```
 
-`logits[:, :-1]` drops the last position (it has nothing to predict) and `labels[:, 1:]` drops the first label (nothing predicts it). `.float()` computes the log-softmax in float32 even when the forward pass ran under bf16 autocast. The baseline `Gemma3Model.forward(x, targets)` is not used for the loss; the model is only asked for logits.
+`logits[:, :-1]` drops the last position (it has nothing to predict) and `labels[:, 1:]` drops the first label (nothing predicts it). In pre-training the batcher already returns targets shifted by one; here the labels line up with the inputs, so the loss does the shift. `.float()` computes the log-softmax in float32 even when the forward pass ran under bf16 autocast. The model is only asked for logits; `Gemma3Model.forward(x, targets)` is not used for the loss.
 
-[`04_sft.py`](../04_sft.py) is the script. `load_examples` reads and encodes both slices and prints the `[data]` line. `train_step` is one forward pass under the autocast context, `sft_loss`, backward, gradient clipping, an optimizer step and a scheduler step. `make_optimizer` builds AdamW and the scheduler. `evaluate` computes the token-weighted eval loss. `main` puts it together: `max_len` becomes `min(384, context_length)`, so a model with a short context still works.
+[`04_sft.py`](../04_sft.py) is a thin entry point: `SFTTrainer.from_args(parse_stage_args("sft", ...)).fit()`. The work happens in two classes:
 
-[`alignment/runtime.py`](../alignment/runtime.py) is shared by scripts 04 to 08. `resolve_runtime` picks CUDA, then the Apple GPU (`mps`), then the CPU; weights stay float32 and GPU forward passes run under bf16 autocast, the same policy as pre-training. `base_parser` adds the common flags (`--config`, `--model_config`, `--device`, `--max_steps`, `--limit`), and `capped` applies `--limit` and `--max_steps`.
+- `BaseTrainer` in [`alignment/trainers/base.py`](../alignment/trainers/base.py) is shared by SFT, the reward model, PPO and GRPO. `from_args` loads the config, resolves the runtime (printing the `[runtime]` line) and seeds the random generators, then calls the stage's constructor. `fit` runs `before_training`, opens the `RunLogger`, runs `train` and then `after_training`. `train` is the step loop: `train_step`, log, a progress line on step 1 and every `print_every` steps, and `evaluate_during_training` every `eval_interval` steps and at the end. `adamw_with_schedule` builds AdamW (betas 0.9, 0.95) and the warmup-then-cosine schedule with the warmup capped at a tenth of the run.
+- `SFTTrainer` in [`alignment/trainers/sft.py`](../alignment/trainers/sft.py) fills in the SFT parts. Its constructor loads the pre-trained model, prints the `[model]` line, sets `max_len` to `min(384, context_length)` (so a model with a short context still works) and calls `_load_examples`, which reads and encodes both slices and prints the `[data]` line. `evaluate` computes the token-weighted eval loss, and `before_training` prints it as step 0. `train_step` is one forward pass under `runtime.autocast()`, `sft_loss`, backward, gradient clipping, an optimizer step and a scheduler step. `after_training` saves the checkpoint.
 
-[`alignment/checkpoints.py`](../alignment/checkpoints.py) loads and saves models. `load_pretrained` reads the bare state dict that pre-training saved (`data/models/best_model_params.pt`) together with `config/model_config.json`. `save_lm` writes the SFT checkpoint as a dictionary, `{"model": state_dict, "model_config": {...}}` plus the eval history, so later stages rebuild the right shape without being told the config. `save_checkpoint` writes to a temporary file and renames it, so a crash never leaves a half-written checkpoint.
+[`alignment/cli.py`](../alignment/cli.py) defines every flag of scripts 04 to 08 once. `base_parser` adds the common flags (`--config`, `--model_config`, `--device`, `--max_steps`, `--limit`), `STAGE_ARGS` lists each stage's own paths (`--init`, `--out`, `--train_file`, `--valid_file` for SFT), and `capped` applies `--limit` and `--max_steps`. `load_stage` reads the stage config with `load_json_config` from [`core/config.py`](../core/config.py), which drops the `_notes` keys.
+
+`Runtime` in [`core/runtime.py`](../core/runtime.py) is the precision policy, shared with pre-training. `Runtime.resolve` picks CUDA, then the Apple GPU (`mps`), then the CPU; weights stay float32, and `autocast()` wraps GPU forward passes in bf16 autocast (and does nothing on the CPU). `describe()` is the `[runtime]` line.
+
+[`alignment/models/checkpoints.py`](../alignment/models/checkpoints.py) loads and saves models. `load_pretrained` reads the bare state dict that pre-training saved (`data/models/best_model_params.pt`) together with `config/model_config.json`. `save_lm` writes the SFT checkpoint as a dictionary, `{"model": state_dict, "model_config": {...}}` plus the eval history, so later stages rebuild the right shape without being told the config. It writes through `atomic_torch_save` in [`core/io.py`](../core/io.py), which saves to a temporary file and renames it, so a crash never leaves a half-written checkpoint.
 
 The tests in [`tests/test_alignment_data.py`](../tests/test_alignment_data.py) pin down this behaviour: parsing with the Summary after the story, the fixed prompt order, the response ending in exactly one 50256, `-100` on prompt and padding, dropping over-long examples, and `sft_loss` counting only response tokens. Run them with:
 
@@ -223,7 +228,7 @@ The tests in [`tests/test_alignment_data.py`](../tests/test_alignment_data.py) p
 
 ```
 .............                                                            [100%]
-13 passed in 2.19s
+13 passed in 2.85s
 ```
 
 ## Run it
@@ -262,11 +267,11 @@ Now run 30 steps on at most 2,000 training records (and at most 500 eval records
 [data] train 1275 examples (725 longer than 256 tokens dropped), eval 336 (164 dropped)
 step 0: eval loss 10.8265 (pre-trained model, before SFT)
 [logger] W&B not configured; logging to /private/tmp/claude-501/s/223957603998/scratchpad/g3_tutorial_runs/05-sft/sft_log.jsonl
-step 1/30 | loss 10.8253 | lr 1.67e-05 | grad_norm 0.38 | 23,046 tokens/s
-step 10/30 | loss 10.8076 | lr 2.58e-05 | grad_norm 0.39 | 34,924 tokens/s
-step 20/30 | loss 10.7716 | lr 1.12e-05 | grad_norm 0.39 | 34,987 tokens/s
-step 30/30 | loss 10.8097 | lr 3.00e-06 | grad_norm 0.37 | 36,216 tokens/s
-step 30: eval loss 10.8044 (perplexity 49236.22)
+step 1/30 | loss 10.8253 | lr 1.67e-05 | grad_norm 0.38 | 14,993 tokens/s
+step 10/30 | loss 10.8076 | lr 2.58e-05 | grad_norm 0.39 | 19,363 tokens/s
+step 20/30 | loss 10.7716 | lr 1.12e-05 | grad_norm 0.39 | 23,831 tokens/s
+step 30/30 | loss 10.8096 | lr 3.00e-06 | grad_norm 0.37 | 25,870 tokens/s
+step 30: eval loss 10.8044 (perplexity 49236.08)
 [saved] /private/tmp/claude-501/s/223957603998/scratchpad/g3_tutorial_runs/05-sft/sft_model.pt (eval loss 10.8044, was 10.8265 before SFT)
 ```
 
@@ -286,7 +291,7 @@ Look inside the checkpoint the run wrote:
 ```bash
 .venv/bin/python - <<'EOF'
 import os, torch
-from alignment.checkpoints import load_lm
+from alignment.models.checkpoints import load_lm
 
 path = os.environ["RUN"] + "/sft_model.pt"
 ckpt = torch.load(path, map_location="cpu", weights_only=True)
@@ -301,7 +306,7 @@ EOF
 ```
 ['eval_history', 'eval_loss', 'eval_loss_before', 'model', 'model_config', 'steps']
 {'n_layers': 2, 'emb_dim': 64, 'context_length': 256, 'dtype': 'float32'}
-10.826491687789003 [{'step': 30, 'eval_loss': 10.804384799992734}] 30
+10.826491687789003 [{'step': 30, 'eval_loss': 10.804381878525637}] 30
 Gemma3Model 6503168
 ```
 
@@ -325,8 +330,8 @@ What to watch, qualitatively. The step 0 eval loss is the pre-trained model's lo
 
 ```bash
 .venv/bin/python - <<'EOF'
-from alignment.instruct import get_tokenizer, load_records
-from alignment.sft_data import encode_examples
+from alignment.data.instruct import get_tokenizer, load_records
+from alignment.data.sft import encode_examples
 
 records = load_records("data/instruct/TinyStories-Instruct-train.txt", limit=20000)   # the SFT slice
 for max_len in (256, 384, 512):
@@ -343,7 +348,7 @@ max_len 512: kept 19,357, dropped 643 -> 1,209 steps at batch 16
 
 256 would throw away a third of the data, and the dropped ones are the longest stories, so the model would learn that stories are short. 512 keeps almost everything for 5% more steps, but RLHF later generates up to 256 new tokens after the prompt, and pre-training used a 512-token block, so 384 leaves room.
 
-2. Train on the prompt too. In a copy of `alignment/sft_data.py` in your own branch, make `build_sft_example` return `labels = input_ids`. On the DGX, compare samples. The model now also learns to write prompts, so it may start writing `Words:` lines inside its stories.
+2. Train on the prompt too. In a copy of `alignment/data/sft.py` in your own branch, make `build_sft_example` return `labels = input_ids`. On the DGX, compare samples. The model now also learns to write prompts, so it may start writing `Words:` lines inside its stories.
 
 3. Change the learning rate. Copy the config, set `learning_rate` to 1e-4 (pre-training's rate) and compare the eval loss curve and samples with the 3e-5 run. Watch whether the step 250 eval loss is better but the stories become less varied.
 
@@ -373,8 +378,8 @@ Every real end-of-text label disappears, so the model is never trained to stop. 
 
 ```bash
 .venv/bin/python - <<'EOF'
-from alignment.instruct import PAD_ID, get_tokenizer, load_records
-from alignment.sft_data import collate_sft, encode_examples
+from alignment.data.instruct import PAD_ID, get_tokenizer, load_records
+from alignment.data.sft import collate_sft, encode_examples
 
 path = "data/instruct/TinyStories-Instruct-train.txt"
 records = load_records(path, skip=8941, limit=1) + load_records(path, skip=5437, limit=1)
@@ -417,9 +422,10 @@ To measure SFT speed at full size on this Mac (an Apple M4 Max), I saved a rando
 mkdir -p $RUN/speed
 .venv/bin/python -c "
 import sys, torch
-from alignment.checkpoints import build_lm, read_model_config
+from alignment.models.checkpoints import build_lm
+from core.config import load_model_config
 torch.manual_seed(0)
-m = build_lm(read_model_config('config/model_config.json'))
+m = build_lm(load_model_config('config/model_config.json'))
 print(sum(p.numel() for p in m.parameters())/1e6)
 torch.save(m.state_dict(), sys.argv[1] + '/random_270m.pt')
 " $RUN/speed
@@ -438,17 +444,17 @@ With a config copy whose `log_path` pointed into `$RUN/speed`:
 [data] train 1030 examples (170 longer than 384 tokens dropped), eval 490 (10 dropped)
 step 0: eval loss 10.9795 (pre-trained model, before SFT)
 ...
-step 10/20 | loss 10.4185 | lr 1.88e-05 | grad_norm 1.22 | 2,257 tokens/s
-step 20/20 | loss 10.1032 | lr 3.00e-06 | grad_norm 1.34 | 2,281 tokens/s
-step 20: eval loss 10.1509 (perplexity 25615.38)
+step 10/20 | loss 10.4185 | lr 1.88e-05 | grad_norm 1.22 | 2,233 tokens/s
+step 20/20 | loss 10.1032 | lr 3.00e-06 | grad_norm 1.34 | 1,727 tokens/s
+step 20: eval loss 10.1509 (perplexity 25615.37)
 ```
 
-The 18,508 kept SFT examples hold 4,326,872 tokens. At about 2,280 tokens/s that is roughly half an hour of training steps on this Mac, plus five evaluations, so a full SFT run is practical here too. Your DGX numbers will be faster. On the DGX the code takes the CUDA path with the same precision policy: bf16 autocast, float32 master weights.
+The rate depends on what else is using the GPU: an earlier run of the same command reached 2,281 tokens/s at step 20, this one 1,727. The 18,508 kept SFT examples hold 4,326,872 tokens, so at 1,700 to 2,300 tokens/s a full run is about 30 to 45 minutes of training steps on this Mac, plus five evaluations. A full SFT run is practical here too. Your DGX numbers will be faster. On the DGX the code takes the CUDA path with the same precision policy: bf16 autocast, float32 master weights.
 
 Three practical notes:
 
 - Small `--limit` runs drop more than you might expect. The first records of the train file are unusually long: in a 200-record run at full size, 141 of 200 were longer than 384 tokens, which left 59 examples and only 3 steps. Over all 20,000 records, only 7.5% are dropped.
-- The log file is opened fresh (mode `"w"`) at the start of every run, at the config's `log_path`. A quick smoke run with the shipped config overwrites `data/models/sft_log.jsonl` from your real run. Use a config copy for experiments, as in Run it.
+- `RunLogger` in [`core/run_logger.py`](../core/run_logger.py) opens the log file fresh (mode `"w"`) at the start of every run, at the config's `log_path`. A quick smoke run with the shipped config overwrites `data/models/sft_log.jsonl` from your real run. Use a config copy for experiments, as in Run it.
 - `--device auto` is the default: CUDA on the DGX, the Apple GPU here. Pass `--device cpu` to force the CPU.
 
 ## Recap

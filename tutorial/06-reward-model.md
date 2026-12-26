@@ -28,7 +28,7 @@ In words: if the chosen story scores much higher, the model is confident it wins
 ```bash
 .venv/bin/python - <<'EOF'
 import torch
-from alignment.reward_model import bradley_terry_loss
+from alignment.models.reward_model import bradley_terry_loss
 
 for gap in (-2.0, -1.0, 0.0, 1.0, 2.0, 5.0):
     r_chosen, r_rejected = torch.tensor([gap]), torch.tensor([0.0])
@@ -53,17 +53,17 @@ The last line shows an important property: rewards of 7 and 5 give the same loss
 
 ### The reward model: a backbone and one linear layer
 
-The reward model in [`alignment/reward_model.py`](../alignment/reward_model.py) is the SFT model from Chapter 5 with one extra layer:
+The reward model in [`alignment/models/reward_model.py`](../alignment/models/reward_model.py) is the SFT model from Chapter 5 with one extra layer:
 
 ```
 prompt + story + <|endoftext|>  ->  Gemma 3 backbone  ->  hidden state at the last real token  ->  Linear(emb_dim, 1)  ->  score
 ```
 
-The backbone starts from the SFT weights, so it already reads prompts and stories well; only the head is new. The head is `nn.Linear(640, 1)` at full size, with small random weights (standard deviation `1/sqrt(emb_dim + 1)`) and a zero bias, so the first scores are near zero. During training the whole backbone is updated too, with a small learning rate (1e-5).
+The backbone starts from the SFT weights, so it already reads prompts and stories well; only the head is new. The head is `nn.Linear(640, 1)` at full size, built by `scalar_head` in [`alignment/models/heads.py`](../alignment/models/heads.py) with small random weights (standard deviation `1/sqrt(emb_dim + 1)`) and a zero bias, so the first scores are small. During training the whole backbone is updated too, with a small learning rate (1e-5).
 
 Why the last real token? Attention is causal, so each position sees only itself and earlier positions. The last token is the only one whose hidden state has seen the whole prompt and the whole story. Every sequence here ends with end-of-text, so the score is read at that token.
 
-The head needs the hidden state, the vector just before the output layer turns it into vocabulary logits. The baseline `Gemma3Model.forward` returns only logits, and the baseline code stays unchanged. So [`alignment/hidden.py`](../alignment/hidden.py) has `final_hidden`, which repeats the model's forward pass up to the final RMSNorm with the model's own modules, masks and RoPE tables. A test checks that `model.out_head(final_hidden(model, x))` equals `model(x)`; you will see it below too.
+The head needs the hidden state, the vector just before the output layer turns it into vocabulary logits. `Gemma3Model` in [`architecture/gemma3.py`](../architecture/gemma3.py) splits its forward pass in two for this: `hidden_states(x)` runs the embeddings, every block and the final RMSNorm, and `logits(hidden)` applies the output layer. `forward` is `logits(hidden_states(x))` plus the optional loss, so the language model computes exactly what it did before, and the reward model calls `hidden_states` alone. A test checks that `model.logits(model.hidden_states(x))` equals `model(x)`; you will see it below too.
 
 ### Right padding does not change a score
 
@@ -72,11 +72,10 @@ Pairs are scored in batches, so shorter sequences are right-padded with 50256, t
 ```bash
 .venv/bin/python - <<'EOF'
 import os, random, torch
-from alignment.checkpoints import load_lm
-from alignment.hidden import final_hidden, lm_logits
-from alignment.instruct import get_tokenizer, load_records
-from alignment.preferences import build_pairs, collate_pairs, encode_pair
-from alignment.reward_model import RewardModel, last_token_index
+from alignment.models.checkpoints import load_lm
+from alignment.data.instruct import get_tokenizer, load_records
+from alignment.data.preferences import build_pairs, collate_pairs, encode_pair
+from alignment.models.reward_model import RewardModel, last_token_index
 
 torch.manual_seed(0)
 lm, _, _ = load_lm(os.environ["RUNS"] + "/05-sft/sft_model.pt")    # the tiny stand-in after SFT
@@ -88,7 +87,7 @@ ids, mask = collate_pairs([(chosen, rejected)])
 print("ids", tuple(ids.shape), "| last real index", last_token_index(mask).tolist())
 print("rejected row 93..97:", ids[1, 93:98].tolist(), "mask", mask[1, 93:98].tolist())
 with torch.no_grad():
-    print("out_head(final_hidden(x)) == model(x):", torch.equal(lm_logits(lm, final_hidden(lm, ids)), lm(ids)[0]))
+    print("logits(hidden_states(x)) == model(x):", torch.equal(lm.logits(lm.hidden_states(ids)), lm(ids)[0]))
     print("scores in the padded batch:", [round(s, 6) for s in rm(ids, mask).tolist()])
     print("rejected scored on its own:", round(rm(torch.tensor([rejected]), torch.ones(1, len(rejected), dtype=torch.long)).item(), 6))
 EOF
@@ -97,16 +96,16 @@ EOF
 ```
 ids (2, 137) | last real index [136, 94]
 rejected row 93..97: [13, 50256, 50256, 50256, 50256] mask [1, 1, 0, 0, 0]
-out_head(final_hidden(x)) == model(x): True
-scores in the padded batch: [-0.399043, -0.226911]
-rejected scored on its own: -0.226911
+logits(hidden_states(x)) == model(x): True
+scores in the padded batch: [-0.399042, -0.226907]
+rejected scored on its own: -0.226907
 ```
 
 The rejected row has 95 real tokens: `.` at 93, the real end-of-text at 94, then padding with the same id but mask 0. Its score is identical in the padded batch and on its own. (`RUNS` is set in Run it below. The scores themselves mean nothing: a tiny untrained stand-in model, to show the pipeline runs.)
 
 ### Building preference pairs automatically
 
-[`alignment/preferences.py`](../alignment/preferences.py) turns each Instruct record into one pair. The chosen response is always the record's own story. The rejected response is one of three damaged versions, picked at random with the weights in `rejection_mix` (equal by default):
+[`alignment/data/preferences.py`](../alignment/data/preferences.py) turns each Instruct record into one pair. The chosen response is always the record's own story. The rejected response is one of three damaged versions, picked at random with the weights in `rejection_mix` (equal by default):
 
 - `other_story`: a different record's story. Fluent and complete, but written for another prompt.
 - `truncated`: the same story cut after a random number of sentences (at least one sentence kept, at least one removed). It has no ending.
@@ -157,8 +156,8 @@ Note that the shuffle left the first three sentences in place by chance; only th
 .venv/bin/python - <<'EOF'
 import random
 from collections import Counter
-from alignment.instruct import get_tokenizer, load_records
-from alignment.preferences import build_pairs, encode_pair
+from alignment.data.instruct import get_tokenizer, load_records
+from alignment.data.preferences import build_pairs, encode_pair
 
 # The same records, seed and mix as 05_reward_model.py --limit 400
 records = load_records("data/instruct/TinyStories-Instruct-train.txt", limit=400, skip=20000)
@@ -209,10 +208,10 @@ That matters because Chapters 7 and 8 do not sample stories at random: they sear
 
 ## Code tour
 
-[`alignment/preferences.py`](../alignment/preferences.py) builds pairs. `_sentences_and_gaps` splits a story into sentences and the whitespace between them; `truncate_story`, `shuffle_story` and `other_story` make the three damages; `build_pair` picks a kind from `rejection_mix` and falls back to `other_story` when needed. `encode_pair` encodes `prompt + response` for both sides and drops the pair if either does not fit. `collate_pairs` stacks all chosen rows first, then all rejected rows, right-pads them and builds the attention mask:
+[`alignment/data/preferences.py`](../alignment/data/preferences.py) builds pairs. `_sentences_and_gaps` splits a story into sentences and the whitespace between them; `truncate_story`, `shuffle_story` and `other_story` make the three damages; `build_pair` picks a kind from `rejection_mix` and falls back to `other_story` when needed. `encode_pair` encodes `prompt + response` for both sides and drops the pair if either does not fit. `collate_pairs` stacks all chosen rows first, then all rejected rows, right-pads them and builds the attention mask (docstring left out):
 
 ```python
-def collate_pairs(encoded):
+def collate_pairs(encoded: list[tuple[list[int], list[int]]]) -> tuple[torch.Tensor, torch.Tensor]:
     rows = [c for c, _ in encoded] + [r for _, r in encoded]
     width = max(len(r) for r in rows)
     ids = torch.tensor([r + [PAD_ID] * (width - len(r)) for r in rows], dtype=torch.long)
@@ -220,25 +219,25 @@ def collate_pairs(encoded):
     return ids, mask
 ```
 
-[`alignment/reward_model.py`](../alignment/reward_model.py) is the model. `last_token_index` and `pool_last` pick the hidden state at each row's last real token. `float32_head` runs the linear head in float32 even inside a bf16 autocast region, so scores and their differences keep full precision. `RewardModel.forward` is three lines: `final_hidden`, `pool_last`, the head. `bradley_terry_loss` is `-F.logsigmoid(r_chosen - r_rejected).mean()`, computed in float32.
+[`alignment/models/reward_model.py`](../alignment/models/reward_model.py) is the model. `last_token_index` and `pool_last` pick the hidden state at each row's last real token. `RewardModel.forward` is two lines: `self.backbone.hidden_states(input_ids)`, then the head on `pool_last` of it. `bradley_terry_loss` is `-F.logsigmoid(r_chosen - r_rejected).mean()`, computed in float32.
 
-[`alignment/hidden.py`](../alignment/hidden.py) has `final_hidden` (the forward pass up to the final norm) and `lm_logits` (the output layer applied to it).
+[`alignment/models/heads.py`](../alignment/models/heads.py) holds the two helpers the reward model shares with PPO's value head: `scalar_head` (a fresh `Linear(emb_dim, 1)`) and `float32_head`, which runs the head in float32 even inside a bf16 autocast region, so scores and their differences keep full precision.
 
-[`05_reward_model.py`](../05_reward_model.py) is the script. `make_pairs` loads a slice, builds and encodes pairs and prints the `[data]` line. `score_pairs` runs one forward pass over the `2B` rows of a batch and splits the scores into the first `B` (chosen) and the last `B` (rejected). `evaluate` counts wins per type. `train` is AdamW plus the warmup-then-cosine scheduler from Chapter 5, with batches of 8 pairs (16 sequences); it prints the loss, the batch accuracy and the mean margin `r_c - r_r`. `main` loads the SFT checkpoint with `load_lm`, wraps it in `RewardModel`, measures accuracy before training (step 0), trains and saves.
+[`05_reward_model.py`](../05_reward_model.py) is a thin entry point: `RewardModelTrainer.from_args(parse_stage_args("reward", ...)).fit()`. `RewardModelTrainer` in [`alignment/trainers/reward.py`](../alignment/trainers/reward.py) runs on the same `BaseTrainer` loop as SFT (Chapter 5). Its constructor loads the SFT checkpoint with `load_lm`, wraps it in `RewardModel` and calls `_make_pairs` for both slices, which loads records, builds and encodes pairs and prints the `[data]` line. `score_pairs` runs one forward pass over the `2B` rows of a batch and splits the scores into the first `B` (chosen) and the last `B` (rejected). `evaluate` counts wins per type, and `before_training` prints it as step 0. `train_step` is one AdamW step under the same warmup-then-cosine schedule as SFT (`adamw_with_schedule`), with batches of 8 pairs (16 sequences); its progress text is the loss, the batch accuracy and the mean margin `r_c - r_r`. `after_training` saves the model.
 
-[`alignment/checkpoints.py`](../alignment/checkpoints.py) saves the result with `save_reward_model` as `{"backbone": ..., "head": ..., "model_config": ...}` plus the accuracies, and `load_reward_model` rebuilds it for Chapters 7 to 9.
+[`alignment/models/checkpoints.py`](../alignment/models/checkpoints.py) saves the result with `save_reward_model` as `{"backbone": ..., "head": ..., "model_config": ...}` plus the accuracies, and `load_reward_model` rebuilds it for Chapters 7 to 9.
 
 The settings live in [`config/reward_config.json`](../config/reward_config.json): `train_skip` 20,000 and `num_train_pairs` 20,000 (train records 20,000 to 39,999), `num_eval_pairs` 600 (valid records 0 to 599, built with seed 1235), `max_len` 384, `learning_rate` 1e-5 decaying to 1e-6, one epoch, accuracy every 500 steps.
 
-The tests in [`tests/test_alignment_model.py`](../tests/test_alignment_model.py) cover `final_hidden`, `pool_last`, padding invariance with pad = end-of-text, and the Bradley–Terry value; [`tests/test_alignment_data.py`](../tests/test_alignment_data.py) covers sentence splitting, the three damages and the fallback.
+The tests in [`tests/test_alignment_model.py`](../tests/test_alignment_model.py) cover `hidden_states` and `logits`, `pool_last`, padding invariance with pad = end-of-text, and the Bradley–Terry value; [`tests/test_alignment_data.py`](../tests/test_alignment_data.py) covers sentence splitting, the three damages and the fallback.
 
 ```bash
-.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_alignment_model.py -k "final_hidden or pool_last or reward or bradley"
+.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_alignment_model.py -k "hidden_states or pool_last or reward or bradley"
 ```
 
 ```
 ....                                                                     [100%]
-4 passed, 3 deselected in 2.15s
+4 passed, 3 deselected in 2.07s
 ```
 
 ## Run it
@@ -271,12 +270,12 @@ The config copy moves the log out of `data/models/`. Now train for 40 steps on a
 [data] data/instruct/TinyStories-Instruct-valid.txt: 380 pairs (220 longer than 256 tokens dropped)
 step 0: held-out accuracy all 0.450 | other_story 0.423 | shuffled 0.447 | truncated 0.472 (untrained head)
 [logger] W&B not configured; logging to /private/tmp/claude-501/s/223957603998/scratchpad/g3_tutorial_runs/06-reward-model/reward_log.jsonl
-step 1/40 | loss 0.7403 | batch accuracy 0.50 | margin -0.082 | 59,841 tokens/s
-step 10/40 | loss 0.6947 | batch accuracy 0.38 | margin 0.003 | 88,240 tokens/s
-step 20/40 | loss 0.6454 | batch accuracy 0.75 | margin 0.104 | 106,126 tokens/s
-step 30/40 | loss 0.6821 | batch accuracy 0.75 | margin 0.027 | 115,038 tokens/s
-step 40/40 | loss 0.7500 | batch accuracy 0.25 | margin -0.106 | 132,702 tokens/s
-step 40: held-out accuracy all 0.453 | other_story 0.402 | shuffled 0.461 | truncated 0.479
+step 1/40 | loss 0.7405 | batch accuracy 0.50 | margin -0.082 | 59,404 tokens/s
+step 10/40 | loss 0.6945 | batch accuracy 0.38 | margin 0.004 | 91,444 tokens/s
+step 20/40 | loss 0.6452 | batch accuracy 0.75 | margin 0.104 | 107,109 tokens/s
+step 30/40 | loss 0.6818 | batch accuracy 0.75 | margin 0.027 | 115,611 tokens/s
+step 40/40 | loss 0.7498 | batch accuracy 0.25 | margin -0.106 | 131,903 tokens/s
+step 40: held-out accuracy all 0.453 | other_story 0.402 | shuffled 0.454 | truncated 0.486
 [saved] /private/tmp/claude-501/s/223957603998/scratchpad/g3_tutorial_runs/06-reward-model/reward_model.pt (held-out accuracy 0.453, was 0.450)
 ```
 
@@ -285,7 +284,7 @@ How to read it:
 - `[data]`: the stand-in's 256-token context makes `max_len` 256, so almost half the pairs are dropped. With `--limit 600`, the train slice is capped at 600 records and the eval slice at its 600-record default.
 - `step 0`: accuracy before any training, with the fresh head. It is the reference for "did training help?".
 - `loss` hovers around 0.69 (ln 2) and the margin around 0: the scores barely separate chosen from rejected. `batch accuracy` jumps between 0.25 and 0.75 because a batch has only 8 pairs.
-- Held-out accuracy stays at chance: 0.40 to 0.48 per type, on 97 `other_story`, 141 `shuffled` and 142 `truncated` pairs. A 64-wide, 2-layer model that cannot yet predict a single word has nothing to judge stories with.
+- Held-out accuracy stays at chance: 0.40 to 0.49 per type, on 97 `other_story`, 141 `shuffled` and 142 `truncated` pairs. A 64-wide, 2-layer model that cannot yet predict a single word has nothing to judge stories with.
 
 The checkpoint at `$RUNS/06-reward-model/reward_model.pt` has the keys `backbone`, `head`, `model_config`, `accuracy`, `accuracy_before` and `steps`; for the stand-in the head's weight has shape `(1, 64)`.
 
@@ -316,8 +315,8 @@ The numbers come from your own run; this tutorial does not have them.
 .venv/bin/python - <<'EOF'
 import random
 from collections import defaultdict
-from alignment.instruct import get_tokenizer, load_records
-from alignment.preferences import build_pairs, encode_pair
+from alignment.data.instruct import get_tokenizer, load_records
+from alignment.data.preferences import build_pairs, encode_pair
 
 # The held-out pairs of the full-size run: valid records 0-599, seed 1234 + 1, max_len 384
 records = load_records("data/instruct/TinyStories-Instruct-valid.txt", limit=600)
@@ -347,8 +346,8 @@ A token counter gets every `truncated` pair right and 0.596 overall. Keep these 
 ```bash
 .venv/bin/python - <<'EOF'
 import os, torch
-from alignment.checkpoints import load_reward_model
-from alignment.instruct import EOS_ID, encode_prompt, encode_response, get_tokenizer, load_records
+from alignment.models.checkpoints import load_reward_model
+from alignment.data.instruct import EOS_ID, encode_prompt, encode_response, get_tokenizer, load_records
 
 rm = load_reward_model(os.environ["RUNS"] + "/06-reward-model/reward_model.pt").eval()
 enc = get_tokenizer()
@@ -371,7 +370,7 @@ EOF
 the real story     +0.3172
 story told twice   +0.3340
 no end-of-text     +1.2197
-only the words     +0.3023
+only the words     +0.3022
 ```
 
 3. Change the mix. In a config copy, set `rejection_mix` to `{"other_story": 2.0, "truncated": 1.0, "shuffled": 1.0}` and rerun on the DGX. The held-out pairs use the same mix, so compare per-type accuracies, not the overall number.
@@ -420,7 +419,7 @@ The score is read from the hidden state at the last real token. Every chosen seq
 
 ## On this Mac / on the DGX
 
-The full reward-model run pushes 17,459 pairs, 7,632,668 tokens, through the backbone with backward passes, about 1.8 times the 4.3 million tokens of the full SFT run. Chapter 5 measured full-size SFT at about 2,280 tokens/s on this Mac (Apple M4 Max), so expect the reward model run to take longer than SFT here; the speed of this stage was not measured separately. On the DGX the script takes the CUDA path with bf16 autocast and float32 master weights, and your DGX numbers will be faster.
+The full reward-model run pushes 17,459 pairs, 7,632,668 tokens, through the backbone with backward passes, about 1.8 times the 4.3 million tokens of the full SFT run. Chapter 5 measured full-size SFT at 1,700 to 2,300 tokens/s on this Mac (Apple M4 Max), so expect the reward model run to take longer than SFT here; the speed of this stage was not measured separately. On the DGX the script takes the CUDA path with bf16 autocast and float32 master weights, and your DGX numbers will be faster.
 
 Per step, the reward model processes 16 sequences, like SFT. Its sequences average about 219 tokens (7,632,668 tokens over 34,918 sequences) against about 234 for SFT, but it runs almost twice as many steps (2,182 against 1,156).
 
@@ -430,7 +429,7 @@ As in Chapter 5, the log file is opened fresh at the config's `log_path` (`data/
 
 - A reward model maps a prompt and a response to one number. It is trained on preference pairs, not on absolute grades.
 - Bradley–Terry: P(chosen wins) = sigmoid(r_c - r_r), loss = -log sigmoid(r_c - r_r). Only reward differences are trained, so the absolute level means nothing.
-- The model is the SFT backbone plus `Linear(emb_dim, 1)` on the hidden state of the last real token, found from the attention mask; `final_hidden` gets that hidden state without changing the baseline model, and right padding does not change a score.
+- The model is the SFT backbone plus `Linear(emb_dim, 1)` on the hidden state of the last real token, found from the attention mask; `Gemma3Model.hidden_states` gives that hidden state, and right padding does not change a score.
 - Pairs are built automatically: the record's own story against another record's story, the story cut short, or its sentences shuffled. Every response, including the cut one, ends with end-of-text, so no single token gives the answer away.
 - Accuracy is reported per type against a chance level of 0.5, and ties count as wrong. A length rule alone gets 1.000 on `truncated` and 0.596 overall, so read the types separately.
 - The reward model knows only these three damages. RL will search for anything else it scores highly, which is reward hacking; Chapter 7 limits it with a KL penalty.

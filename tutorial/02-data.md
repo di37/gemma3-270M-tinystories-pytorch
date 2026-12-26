@@ -28,28 +28,37 @@ Windows ignore story boundaries. Because every story ends with `<|endoftext|>`, 
 
 ## Code tour
 
-### 01_data_preparation.py
+### 01_data_preparation.py and TinyStoriesPreparer
 
-[`01_data_preparation.py`](../01_data_preparation.py) is short. It loads the dataset, and only if `data/processed_datasets/train.bin` does not exist, tokenises and writes the files:
+[`01_data_preparation.py`](../01_data_preparation.py) is a thin entry point: `main()` calls `TinyStoriesPreparer().prepare()`. The work is in [`data_processor/preparer.py`](../data_processor/preparer.py), in a frozen dataclass whose fields hold the settings: `dataset_name="roneneldan/TinyStories"`, `out_dir="data/processed_datasets"`, `processor=processor_gpt2_tokenizer`, `num_proc=8`, `total_batches=1024` and `splits=("train", "validation")`. `prepare` checks for the output first and only then downloads, tokenises and writes:
 
 ```python
-ds = load_dataset("roneneldan/TinyStories")
-
-if not os.path.exists("data/processed_datasets/train.bin"):
-    tokenized = ds.map(
-        processor_gpt2_tokenizer,
-        remove_columns=['text'],
-        desc="tokenizing the splits",
-        num_proc=8,
-        )
+if self.is_prepared():
+    names = ", ".join(str(self.bin_path(s)) for s in self.splits)
+    print(f"[data] {names} already exist; delete them to prepare the data again")
+    return []
+tokenized = self.tokenize(self.download())
+return [self.write_split(split, dset) for split, dset in tokenized.items()]
 ```
 
-`ds.map` runs `processor_gpt2_tokenizer` on every story in 8 worker processes and replaces the `text` column with `ids` and `len`. Then, for each split, it sums the lengths, creates a file of exactly that many `uint16` values with `np.memmap(..., mode='w+')`, and fills it in 1,024 contiguous shards, so the whole dataset never has to sit in memory as one Python list:
+`is_prepared` is true only when the `.bin` file of every split exists. `download` calls Hugging Face's `load_dataset`, which caches the dataset after the first download. `tokenize` runs the processor over every story in 8 worker processes and replaces the `text` column with `ids` and `len`:
+
+```python
+return dataset.map(
+    self.processor,
+    remove_columns=['text'],
+    desc="tokenizing the splits",
+    num_proc=self.num_proc,
+)
+```
+
+`write_split` then sums the lengths of one split, creates a file of exactly that many `uint16` values with `np.memmap(..., mode='w+')`, and fills it in 1,024 contiguous shards, so the whole dataset never has to sit in memory as one Python list:
 
 ```python
 arr_len = np.sum(dset['len'], dtype=np.uint64)
-filename = f'data/processed_datasets/{split}.bin'
-dtype = np.uint16 # (can do since enc.max_token_value == 50256 is < 2**16)
+filename = self.bin_path(split)
+filename.parent.mkdir(parents=True, exist_ok=True)
+dtype = np.uint16  # (can do since enc.max_token_value == 50256 is < 2**16)
 arr = np.memmap(filename, dtype=dtype, mode='w+', shape=(arr_len,))
 ```
 
@@ -60,13 +69,14 @@ The split names come from the dataset, so the files are `train.bin` and `validat
 [`data_processor/process.py`](../data_processor/process.py) has two tokenizer functions. `processor_gemma3_tokenizer` uses Google's Gemma 3 tokenizer through `transformers` and is not used by the pipeline. `processor_gpt2_tokenizer` is the one `01` uses:
 
 ```python
-def processor_gpt2_tokenizer(example):
-    enc = tiktoken.get_encoding("gpt2")
-    ids = enc.encode_ordinary(example['text']) # encode_ordinary ignores any special tokens
-    ids.append(enc.eot_token) # FIX: <|endoftext|> (50256) after every story, so the model learns where stories end
-    out = {'ids': ids, 'len': len(ids)}
-    return out
+enc = tiktoken.get_encoding("gpt2")
+ids = enc.encode_ordinary(example['text'])  # encode_ordinary ignores any special tokens
+ids.append(enc.eot_token)  # FIX: <|endoftext|> (50256) after every story, so the model learns where stories end
+out = {'ids': ids, 'len': len(ids)}
+return out
 ```
+
+(This is the body of `processor_gpt2_tokenizer(example: dict) -> dict`, below its docstring.)
 
 [tiktoken](https://github.com/openai/tiktoken) is OpenAI's fast BPE implementation, and `"gpt2"` is the 50,257-token vocabulary of GPT-2. Two methods matter:
 
@@ -75,46 +85,49 @@ def processor_gpt2_tokenizer(example):
 
 The repo uses `encode_ordinary` on the text and then appends `enc.eot_token` itself. That gives exactly one 50256 per story, in exactly the right place, whatever the text contains. The one-line fix is the `ids.append(...)`; before it, stories were joined with nothing between them.
 
-Note that `data_processor/__init__.py` imports both functions, so importing the package imports `transformers` even though only tiktoken is used. That is why `transformers` must be installed.
+`processor_gemma3_tokenizer` imports `transformers` only when it is called, so the GPT-2 pipeline does not need `transformers`; `01` does need `datasets` for the download.
 
 ### Why uint16
 
 `np.uint16` holds 0 to 65,535 in 2 bytes. The largest GPT-2 id is 50,256, so every id fits, at half the size of `int32`. `train.bin` is 947,984,472 bytes: exactly 2 bytes for each of its 473,992,236 tokens. A file of raw numbers has no header, so whoever reads it must know the dtype; every reader in this repo opens it as `np.uint16`.
 
-### training/get_batch.py
+### training/batching.py
 
-[`training/get_batch.py`](../training/get_batch.py) (`get_batch`) builds one training batch:
+[`training/batching.py`](../training/batching.py) (`MemmapBatcher`) builds training batches. It is a frozen dataclass with `block_size`, `batch_size`, `device` (default `"cpu"`), `device_type` (default `"cpu"`) and `data_dir` (default `"data/processed_datasets"`). `path(split)` maps `"train"` to `train.bin` and any other name to `validation.bin`. `get_batch(split)` does the work:
 
 ```python
-if split == 'train':
-    data = np.memmap('data/processed_datasets/train.bin', dtype=np.uint16, mode='r')
+data = np.memmap(self.path(split), dtype=np.uint16, mode='r')
+ix = torch.randint(len(data) - self.block_size, (self.batch_size,))
+x = torch.stack([torch.from_numpy((data[i:i + self.block_size]).astype(np.int64)) for i in ix])
+y = torch.stack([torch.from_numpy((data[i + 1:i + 1 + self.block_size]).astype(np.int64)) for i in ix])
+if self.device_type == 'cuda':
+    # pin arrays x,y, which allows us to move them to GPU asynchronously (non_blocking=True)
+    x, y = x.pin_memory().to(self.device, non_blocking=True), y.pin_memory().to(self.device, non_blocking=True)
 else:
-    data = np.memmap('data/processed_datasets/validation.bin', dtype=np.uint16, mode='r')
-ix = torch.randint(len(data) - block_size, (batch_size,))
-x = torch.stack([torch.from_numpy((data[i:i+block_size]).astype(np.int64)) for i in ix])
-y = torch.stack([torch.from_numpy((data[i+1:i+1+block_size]).astype(np.int64)) for i in ix])
+    x, y = x.to(self.device), y.to(self.device)
 ```
 
 - **The memmap is re-opened on every call.** A memmap reads pages of the file only when you touch them. The comment in the file explains that re-creating it each time avoids a memory leak from a long-lived memmap; opening one is cheap.
-- **Random windows.** `ix` holds `batch_size` random start positions anywhere in the file, so each batch mixes pieces of different stories, usually starting mid-story.
+- **Random windows.** `ix` holds `batch_size` random start positions anywhere in the file, so each batch mixes pieces of different stories, usually starting mid-story. They come from PyTorch's default random generator, so `torch.manual_seed` (and the generator state saved for resume, Chapter 3) fixes the batches.
 - **The shift.** `y` is `x` moved one position to the right. At position `t`, the model sees `x[0..t]` and must predict `y[t]`, which is `x[t+1]`. One window of 512 tokens gives 512 training examples at once.
 - **int64.** Ids are converted from `uint16` to `int64`, the type `nn.Embedding` and `cross_entropy` expect.
 - **Pinned memory on CUDA.** On an NVIDIA GPU, `x.pin_memory().to(device, non_blocking=True)` places the batch in page-locked host memory so the copy to the GPU can overlap with computation. On `mps` and `cpu` it is a plain `.to(device)`.
 
-Any split name other than `'train'` reads the validation file; the code passes `"val"`.
+Any split name other than `'train'` reads the validation file; the training code passes `"val"`. `PreTrainer` (Chapter 3) holds one `MemmapBatcher`, and `LossEstimator` in [`training/loss.py`](../training/loss.py) uses it to average the loss over random batches of each split.
 
 ## Run it
 
-**The preparation command.** The `.bin` files already exist on this Mac, so this chapter does not re-run it. To build them yourself:
+**The preparation command.** The `.bin` files already exist on this Mac, so running it only reports that and stops, without touching the network:
 
 ```bash
 .venv/bin/python 01_data_preparation.py
 ```
 
-Two behaviours to know:
+```
+[data] data/processed_datasets/train.bin, data/processed_datasets/validation.bin already exist; delete them to prepare the data again
+```
 
-- `load_dataset` runs first, every time. The first call downloads TinyStories into the Hugging Face cache (`~/.cache/huggingface`); later calls load it from there.
-- The script then checks only for `train.bin`. If it exists, nothing is tokenised or written, and the script exits silently. So if you have `.bin` files from before the end-of-text fix, or an interrupted run left a partial `train.bin`, delete both files first: `rm data/processed_datasets/train.bin data/processed_datasets/validation.bin`.
+On a machine without the files, the same command downloads TinyStories into the Hugging Face cache (`~/.cache/huggingface`), tokenises it and writes both files, with progress bars for the tokenising and for each file. The check looks only at whether the files exist, not at what is in them. So if you have `.bin` files from before the end-of-text fix, or an interrupted run left a partial file, delete both first: `rm data/processed_datasets/train.bin data/processed_datasets/validation.bin`.
 
 **Look at the raw dataset** (from the local cache; `HF_DATASETS_OFFLINE=1` tells `datasets` not to contact the Hub):
 
@@ -251,22 +264,23 @@ position of first end-of-text: 82
 ```bash
 .venv/bin/python - <<'EOF'
 import time, torch, tiktoken
-from training.get_batch import get_batch
+from training import MemmapBatcher
 enc = tiktoken.get_encoding("gpt2")
 
 torch.manual_seed(0)
-x, y = get_batch("val", block_size=8, batch_size=2, device="cpu", device_type="cpu")
+x, y = MemmapBatcher(block_size=8, batch_size=2).get_batch("val")      # device "cpu" by default
 print("x:", x.tolist())
 print("y:", y.tolist())
 print("y[:, :-1] == x[:, 1:]:", torch.equal(y[:, :-1], x[:, 1:]))
 for t in range(3):
     print(f"  given {enc.decode(x[0, :t+1].tolist())!r:40s} -> predict {enc.decode([y[0, t].item()])!r}")
 
-x, y = get_batch("train", block_size=512, batch_size=8, device="mps", device_type="mps")
+batcher = MemmapBatcher(block_size=512, batch_size=8, device="mps", device_type="mps")
+x, y = batcher.get_batch("train")
 print("train batch:", tuple(x.shape), x.dtype, x.device)
 start = time.perf_counter()
 for _ in range(100):
-    x, y = get_batch("train", block_size=512, batch_size=8, device="mps", device_type="mps")
+    x, y = batcher.get_batch("train")
 torch.mps.synchronize()
 print(f"get_batch 8 x 512 on mps: {(time.perf_counter() - start) * 10:.2f} ms per call")
 EOF
@@ -280,10 +294,10 @@ y[:, :-1] == x[:, 1:]: True
   given ' her grandma'                           -> predict ' mix'
   given ' her grandma mix'                       -> predict ' the'
 train batch: (8, 512) torch.int64 mps:0
-get_batch 8 x 512 on mps: 3.13 ms per call
+get_batch 8 x 512 on mps: 2.16 ms per call
 ```
 
-The second row crosses a story boundary: `... 13, 50256, 7454, 2402, 257` is ". <eot> Once upon a". A batch takes about 3 ms, against about 1,000 ms for the forward and backward pass of one micro-batch on this Mac (Chapter 3), so data loading is never the bottleneck.
+The second row crosses a story boundary: `... 13, 50256, 7454, 2402, 257` is ". <eot> Once upon a". A batch takes a few milliseconds (between about 2 and 6 ms across runs here, depending on what else uses the GPU), against about 1,000 ms for the forward and backward pass of one micro-batch on this Mac (Chapter 3), so data loading is never the bottleneck.
 
 ## Experiments
 
@@ -318,14 +332,14 @@ To keep the compute the same, `batch_size` went from 32 to 8: 8 x 512 = 32 x 128
 
 ## Exercises
 
-1. Gemma's own tokenizer has 262,144 tokens. Could its ids be stored in `uint16`? What would you change in `01_data_preparation.py` and `get_batch.py`, and what would happen to the file size?
+1. Gemma's own tokenizer has 262,144 tokens. Could its ids be stored in `uint16`? What would you change in `data_processor/preparer.py` and `training/batching.py`, and what would happen to the file size?
 2. Pre-training runs 150,000 micro-batches of 8 x 512 tokens. How many passes over `train.bin` is that?
 3. How many validation stories are longer than 640 tokens (the longest sequences in the alignment stages)? Adapt the statistics script.
-4. In `get_batch`, why is the upper bound of `torch.randint` `len(data) - block_size` and not `len(data)`?
+4. In `MemmapBatcher.get_batch`, why is the upper bound of `torch.randint` `len(data) - block_size` and not `len(data)`?
 
 <details><summary>Answer</summary>
 
-1. No: `uint16` stops at 65,535. Both files would need `np.uint32` (in `01_data_preparation.py` and in both `np.memmap` calls in `get_batch.py`), and the files would double in size, to 4 bytes per token.
+1. No: `uint16` stops at 65,535. Both files would need `np.uint32` (the `dtype` in `TinyStoriesPreparer.write_split` and the `np.memmap` call in `MemmapBatcher.get_batch`), and the files would double in size, to 4 bytes per token.
 2. 150,000 x 8 x 512 = 614,400,000 tokens, and 614,400,000 / 473,992,236 ≈ 1.3 passes (epochs), on random windows rather than in order.
 3. 188 stories, 0.85%:
 
@@ -349,16 +363,16 @@ validation stories longer than 640 tokens: 188 (0.85%)
 
 ## On this Mac / on the DGX
 
-**This Mac.** The `.bin` files (about 0.95 GB in total) are already in `data/processed_datasets/`, and the statistics script above finished in under a second here. `get_batch` on `mps` uses the plain `.to(device)` path.
+**This Mac.** The `.bin` files (about 0.95 GB in total) are already in `data/processed_datasets/`, and the statistics script above finished in under a second here. `MemmapBatcher.get_batch` on `mps` uses the plain `.to(device)` path.
 
-**The DGX.** You have two options. Copy `train.bin` and `validation.bin` from the Mac into `data/processed_datasets/` on the DGX; they are raw little-endian `uint16` arrays, and both machines are little-endian, so they are portable. Or run `01_data_preparation.py` there, which downloads TinyStories into the Hugging Face cache and tokenises with 8 processes. Either way, check the result with the statistics script: you should see 473,992,236 training tokens and 2,119,719 end-of-text tokens. On CUDA, `get_batch` takes the pinned-memory path with `non_blocking=True` copies.
+**The DGX.** You have two options. Copy `train.bin` and `validation.bin` from the Mac into `data/processed_datasets/` on the DGX; they are raw little-endian `uint16` arrays, and both machines are little-endian, so they are portable. Or run `01_data_preparation.py` there; with no `.bin` files present it downloads TinyStories into the Hugging Face cache and tokenises with 8 processes. Either way, check the result with the statistics script: you should see 473,992,236 training tokens and 2,119,719 end-of-text tokens. On CUDA, `MemmapBatcher.get_batch` takes the pinned-memory path with `non_blocking=True` copies.
 
 ## Recap
 
-- `01_data_preparation.py` downloads TinyStories, tokenises each story with GPT-2 BPE and writes `train.bin` and `validation.bin`; it skips the work if `train.bin` exists.
+- `01_data_preparation.py` calls `TinyStoriesPreparer().prepare()`, which downloads TinyStories, tokenises each story with GPT-2 BPE and writes `train.bin` and `validation.bin`; if both files exist it prints a skip message and downloads nothing.
 - `encode_ordinary` treats all text as plain text; the repo appends id 50256 itself, exactly once per story (2,119,719 in train, 21,990 in validation).
 - Ids are stored as raw `uint16` (max id 50,256 fits in 0–65,535): 2 bytes per token, 474M training tokens in 948 MB.
-- `get_batch` re-opens the memmap each call, cuts random windows, shifts them by one for the targets, and pins memory on CUDA.
+- `MemmapBatcher.get_batch` re-opens the memmap each call, cuts random windows, shifts them by one for the targets, and pins memory on CUDA.
 - Stories average 224 tokens (median 192, 90th percentile 356), so 512-token windows hold almost every whole story; 128-token windows held almost none.
 - Pre-training covers about 1.3 passes over the training tokens.
 

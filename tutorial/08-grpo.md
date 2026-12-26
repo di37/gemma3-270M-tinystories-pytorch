@@ -12,7 +12,7 @@ GRPO (Group Relative Policy Optimization, introduced with DeepSeekMath in 2024) 
 
 ## The idea
 
-One GRPO step in [`07_grpo.py`](../07_grpo.py):
+[`07_grpo.py`](../07_grpo.py) calls `GRPOTrainer.from_args(args).fit()`; one step of `GRPOTrainer.train_step` ([`alignment/trainers/grpo.py`](../alignment/trainers/grpo.py)) does this:
 
 1. Take `prompts_per_step` prompts (4) and repeat each one `group_size` times (4), giving 16 rows. The copies of one prompt are consecutive rows.
 2. Sample a response for every row in one batch, exactly as PPO does.
@@ -29,29 +29,32 @@ Two more differences from PPO. The KL to the reference model is a term in the lo
 
 ### Collecting groups
 
-`collect_groups` in [`07_grpo.py`](../07_grpo.py):
+`GRPOTrainer.collect_groups` (excerpts leave out docstrings; `...` marks one):
 
 ```python
-repeated = [p for p in prompts for _ in range(cfg["group_size"])]
-batch, responses, gen = sample_batch(model, repeated, sampling_settings(cfg), rt.device, rt.ctx)
-scores = reward_scores(reward_model, batch, rt.ctx)
+ctx = self.runtime.autocast()
+repeated = [p for p in prompts for _ in range(self.cfg["group_size"])]
+batch, responses, gen = sample_batch(self.model, repeated, sampling_settings(self.cfg), self.runtime.device,
+                                     ctx)
+scores = reward_scores(self.models.reward_model, batch, ctx)
 rollout = {
     **batch,
-    "old_logprobs": sequence_logprobs(model, batch["input_ids"], rt.ctx),
-    "ref_logprobs": sequence_logprobs(reference, batch["input_ids"], rt.ctx),
+    "old_logprobs": sequence_logprobs(self.model, batch["input_ids"], ctx),
+    "ref_logprobs": sequence_logprobs(self.models.reference, batch["input_ids"], ctx),
     "scores": scores,
-    "advantages": group_advantages(scores, cfg["group_size"]),
+    "advantages": group_advantages(scores, self.cfg["group_size"]),
 }
 ```
 
-Everything else is shared with PPO: `select_prompts`, `sample_batch`, `pack`, `token_logprobs` in float32, and `reward_scores` from [`alignment/rollout.py`](../alignment/rollout.py). Sampling uses temperature 1.0 and top-k 50, so the four copies of a prompt get four different responses.
+Everything else is shared with PPO: `RLModels` and `load_prompts` from [`alignment/rl/setup.py`](../alignment/rl/setup.py), and `select_prompts`, `sample_batch`, `pack`, `token_logprobs` in float32 and `reward_scores` from [`alignment/rl/rollout.py`](../alignment/rl/rollout.py). Both trainers inherit the step loop, logging and periodic saves from `BaseTrainer` ([`alignment/trainers/base.py`](../alignment/trainers/base.py)). Sampling uses temperature 1.0 and top-k 50, so the four copies of a prompt get four different responses.
 
 ### Group-normalised advantages
 
-[`alignment/grpo.py`](../alignment/grpo.py) `group_advantages`:
+[`alignment/rl/grpo.py`](../alignment/rl/grpo.py) `group_advantages`:
 
 ```python
-def group_advantages(rewards, group_size, eps=1e-4):
+def group_advantages(rewards: torch.Tensor, group_size: int, eps: float = 1e-4) -> torch.Tensor:
+    ...
     groups = rewards.float().view(-1, group_size)
     mean = groups.mean(dim=1, keepdim=True)
     std = groups.std(dim=1, keepdim=True) if group_size > 1 else torch.zeros_like(mean)
@@ -61,6 +64,8 @@ def group_advantages(rewards, group_size, eps=1e-4):
 As a formula, for response `i` in its group: `A_i = (r_i - mean(r_group)) / (std(r_group) + eps)`. Run it on two groups of four:
 
 ```python
+from alignment.rl.grpo import group_advantages, grpo_loss, kl_k3
+
 scores = torch.tensor([1.0, 2.0, 3.0, 6.0,   -2.0, -1.9, -2.1, -2.0])
 print("advantages", group_advantages(scores, group_size=4))
 print("same scores:", group_advantages(torch.tensor([5.0, 5.0, 5.0, 5.0]), group_size=4))
@@ -79,12 +84,13 @@ Three things to notice:
 
 ### The k3 KL estimator
 
-The KL term needs an estimate of `KL(pi || pi_ref)` from the tokens the policy actually sampled. PPO's log uses the simplest one, `log pi - log pi_ref` per token (call it k1). It averages to the true KL, but any single value can be negative; you saw `kl -0.010` in Chapter 7's stand-in log. A negative term in a loss would reward drifting away from the reference on some tokens.
+The KL term needs an estimate of `KL(pi || pi_ref)` from the tokens the policy actually sampled. PPO's log uses the simplest one, `log pi - log pi_ref` per token (call it k1). It averages to the true KL, but any single value can be negative; you saw `kl -0.009` in Chapter 7's stand-in log. A negative term in a loss would reward drifting away from the reference on some tokens.
 
 GRPO uses the estimator usually called **k3**:
 
 ```python
-def kl_k3(logprobs, ref_logprobs):
+def kl_k3(logprobs: torch.Tensor, ref_logprobs: torch.Tensor) -> torch.Tensor:
+    ...
     log_ratio = ref_logprobs - logprobs
     return torch.exp(log_ratio) - log_ratio - 1.0
 ```
@@ -111,7 +117,7 @@ With a million samples both land on 0.0253. With 8 samples, k1 even gets the sig
 
 ### The loss: clip, KL, then two averages
 
-`grpo_loss`:
+`grpo_loss` in [`alignment/rl/grpo.py`](../alignment/rl/grpo.py):
 
 ```python
 ratio = torch.exp(logprobs - old_logprobs)
@@ -144,7 +150,7 @@ Each response's gradient adds up to the same size (3 × 0.1667 = 0.5), so the sh
 
 ### The update and the log
 
-`grpo_update` is the same loop as PPO's minus the value loss: `grpo_epochs` steps, one `clip_grad_norm_` over the model at `grad_clip` 1.0 (there is no value head, so PPO's separate clips are not needed), AdamW with one learning rate (2e-6). The printed columns:
+`grpo_update` (same file) is the same loop as PPO's minus the value loss: `grpo_epochs` steps, one `clip_grad_norm_` over the model at `grad_clip` 1.0 (there is no value head, so PPO's separate clips are not needed), AdamW with one learning rate (2e-6), built by `GRPOTrainer.setup_optimization`. The printed columns:
 
 | Column | Meaning |
 |---|---|
@@ -195,15 +201,15 @@ EOF
 [runtime] device=mps dtype=bfloat16 (weights float32)
 [data] 50 prompts from data/instruct/TinyStories-Instruct-train.txt (skip 40000)
 [logger] W&B not configured; logging to .../g3_tutorial_runs/08-grpo/grpo_log.jsonl
-step 1/5 | reward +0.018 | group std 1.435 | loss -0.0000 | kl 0.0000 | clipfrac 0.000 | len 64 | eos 0.00 | gen 300 tokens/s | 4.5s/step
-step 2/5 | reward +0.160 | group std 0.784 | loss -0.0000 | kl 0.0000 | clipfrac 0.000 | len 64 | eos 0.00 | gen 639 tokens/s | 2.2s/step
-step 3/5 | reward -0.158 | group std 0.723 | loss -0.0000 | kl 0.0000 | clipfrac 0.000 | len 64 | eos 0.00 | gen 1407 tokens/s | 0.9s/step
-step 4/5 | reward +0.347 | group std 0.776 | loss -0.0001 | kl 0.0000 | clipfrac 0.000 | len 64 | eos 0.00 | gen 1189 tokens/s | 0.9s/step
-step 5/5 | reward -0.407 | group std 1.197 | loss -0.0000 | kl 0.0000 | clipfrac 0.000 | len 64 | eos 0.00 | gen 1335 tokens/s | 1.0s/step
+step 1/5 | reward +0.018 | group std 1.436 | loss -0.0001 | kl 0.0000 | clipfrac 0.000 | len 64 | eos 0.00 | gen 418 tokens/s | 2.8s/step
+step 2/5 | reward +0.667 | group std 1.016 | loss -0.0000 | kl 0.0000 | clipfrac 0.000 | len 64 | eos 0.00 | gen 833 tokens/s | 1.5s/step
+step 3/5 | reward +0.164 | group std 1.508 | loss -0.0001 | kl 0.0000 | clipfrac 0.000 | len 64 | eos 0.00 | gen 1085 tokens/s | 1.1s/step
+step 4/5 | reward +0.110 | group std 1.241 | loss -0.0001 | kl 0.0000 | clipfrac 0.000 | len 64 | eos 0.00 | gen 965 tokens/s | 1.1s/step
+step 5/5 | reward +0.045 | group std 0.950 | loss -0.0001 | kl 0.0000 | clipfrac 0.000 | len 64 | eos 0.00 | gen 605 tokens/s | 2.0s/step
 [saved] .../g3_tutorial_runs/08-grpo/grpo_policy.pt at step 5
 ```
 
-The first steps were slower (start-up work, and other jobs were using the GPU during this run); ignore the timings. The printed `kl` rounds to 0.0000; the JSONL log shows the real values, for example `2.03e-06` at step 1 and `4.14e-06` at step 2, positive as k3 promises. `group std` is around 0.7–1.4: the untrained reward model gives quite different scores to four samples of the same prompt, so the groups do have something to compare. `len 64` and `eos 0.00` have the same cause as in Chapter 7: an untrained model never samples end-of-text.
+Step times varied between 1.1 and 2.8 s; the stand-in is so small that start-up work and anything else using the GPU dominate, so ignore the timings. The printed `kl` rounds to 0.0000; the JSONL log shows the real values, for example `1.85e-06` at step 1 and `3.76e-06` at step 2, positive as k3 promises. `group std` is between 0.95 and 1.51: the untrained reward model gives quite different scores to four samples of the same prompt, so the groups do have something to compare. `len 64` and `eos 0.00` have the same cause as in Chapter 7: an untrained model never samples end-of-text.
 
 ## Experiments
 

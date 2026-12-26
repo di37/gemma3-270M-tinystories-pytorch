@@ -1,6 +1,6 @@
 # Chapter 0 — Start here
 
-> By the end of this chapter you know what this repository builds, how its eight scripts hand checkpoints to each other, and you have a working environment that passes all 55 tests.
+> By the end of this chapter you know what this repository builds, how its eight scripts hand checkpoints to each other, and you have a working environment that passes all 90 tests.
 
 **Time:** ~20 min reading, ~10 min running.  **Prerequisite:** none beyond Python and PyTorch (`nn.Module`, autograd, optimizers, a training loop).
 
@@ -58,8 +58,8 @@ The roadmap:
 | Chapter | File | What you build or learn |
 |---|---|---|
 | 0 | [00-start-here.md](00-start-here.md) | The pipeline, the fixes, a working environment |
-| 1 | [01-architecture.md](01-architecture.md) | Every layer of `Gemma3Model`: RMSNorm, RoPE, multi-query attention, sliding windows, GeGLU |
-| 2 | [02-data.md](02-data.md) | Tokenising TinyStories with GPT-2 BPE into `uint16` memmaps, and sampling batches |
+| 1 | [01-architecture.md](01-architecture.md) | Every layer of `Gemma3Model`: RMSNorm, RoPE, multi-query attention, sliding windows, GeGLU, `hidden_states` / `logits` / `generate` |
+| 2 | [02-data.md](02-data.md) | Tokenising TinyStories with GPT-2 BPE into `uint16` memmaps (`TinyStoriesPreparer`), and sampling batches (`MemmapBatcher`) |
 | 3 | [03-pre-training.md](03-pre-training.md) | The pre-training loop: mixed precision, gradient accumulation, LR schedule, resume |
 | 4 | [04-inference.md](04-inference.md) | Sampling stories from the trained model: temperature, top-k, end-of-text |
 | 5 | [05-sft.md](05-sft.md) | Supervised fine-tuning on instruction prompts, with a response-only loss |
@@ -88,22 +88,27 @@ The roadmap:
 The repository, top to bottom:
 
 ```
-01_data_preparation.py   download TinyStories, tokenise, write .bin files           (Chapter 2)
-02_pre_training.py       pre-train Gemma3Model, save best_model_params.pt          (Chapter 3)
-03_inference.ipynb       load the checkpoint and generate stories                  (Chapter 4)
-04_sft.py ... 08_evaluate.py   alignment stages                                    (Chapters 5-9)
-architecture/            Gemma3Model and the model-config loader                   (Chapter 1)
-block/                   attention, feed-forward, RMSNorm, RoPE, transformer block (Chapter 1)
-data_processor/          tokenizer functions used by 01                            (Chapter 2)
-training/                batches, loss estimate, config, LR schedule, logger, resume
-alignment/               SFT data, reward model, sampling, PPO, GRPO, metrics
+01_data_preparation.py   TinyStoriesPreparer: download, tokenise, write .bin files            (Chapter 2)
+02_pre_training.py       PreTrainer: pre-train Gemma3Model, save best_model_params.pt         (Chapter 3)
+03_inference.ipynb       load the checkpoint and generate stories                             (Chapter 4)
+04_sft.py ... 08_evaluate.py   one trainer class per stage, then the Evaluator                (Chapters 5-9)
+core/                    shared: config loading, Runtime (device, precision), RunLogger,
+                         atomic checkpoint save, sample_next
+architecture/            Gemma3Model (hidden_states, logits, forward, generate)               (Chapter 1)
+block/                   attention, feed-forward, RMSNorm, RoPE, transformer block            (Chapter 1)
+data_processor/          TinyStoriesPreparer and the tokenizer functions                      (Chapter 2)
+training/                PreTrainer, MemmapBatcher, LossEstimator, LR schedule, resume        (Chapters 2-3)
+alignment/               cli, data/, models/, rl/, trainers/, evaluation/                     (Chapters 5-9)
 config/                  one JSON file per stage
-tests/                   55 tests, including an end-to-end CPU run of 04-08
+scripts/                 golden_master.py: records every stage's numbers to check a refactor
+tests/                   90 tests, including an end-to-end CPU run of 04-08
 ```
+
+The numbered scripts are thin entry points: each parses its arguments and calls one class. [ARCHITECTURE.md](../ARCHITECTURE.md) maps every package to its main classes and explains how the code was reorganised from your original layout without changing any result.
 
 ### What was fixed in your baseline
 
-Each fix has a test. The details and reasoning are in [FIXES.md](../FIXES.md).
+Fixes 1–7 each have a test in `tests/test_fixes.py` or `tests/test_resume.py`. The details and reasoning are in [FIXES.md](../FIXES.md).
 
 | # | Fix | One line |
 |---|---|---|
@@ -121,7 +126,7 @@ Two things were left alone on purpose: the evaluation schedule (`eval_iters` 500
 
 ### Logging: Weights & Biases is optional
 
-[`training/run_logger.py`](../training/run_logger.py) (`RunLogger`, `choose_backend`) decides where metrics go. With `"logger": "auto"` (the default in every config file) it uses W&B only if the `wandb` package is installed and you are logged in, through `WANDB_API_KEY` or `~/.netrc`. Otherwise it writes one JSON object per line to `data/models/train_log.jsonl` for pre-training, or `data/models/<stage>_log.jsonl` for stages 04–07. Set `"logger": "wandb"` or `"local"` in a config to force one.
+[`core/run_logger.py`](../core/run_logger.py) (`RunLogger`, `choose_backend`) decides where metrics go. With `"logger": "auto"` (the default in every config file) it uses W&B only if the `wandb` package is installed and you are logged in, through `WANDB_API_KEY` or `~/.netrc`. Otherwise it writes one JSON object per line to `data/models/train_log.jsonl` for pre-training, or `data/models/<stage>_log.jsonl` for stages 04–07. Set `"logger": "wandb"` or `"local"` in a config to force one.
 
 ### Where outputs go
 
@@ -161,7 +166,7 @@ uv pip install -r requirements.txt datasets transformers wandb pytest
 On this Mac the packages were already installed, so uv only checked them:
 
 ```
-Checked 9 packages in 35ms
+Checked 9 packages in 26ms
 ```
 
 The tutorial calls `.venv/bin/python` directly, so every command works whether or not you ran `source .venv/bin/activate`.
@@ -181,17 +186,23 @@ torch 2.16.0
 cuda: False | mps: True
 ```
 
-`mps` is PyTorch's backend for Apple-silicon GPUs. Now ask the training code which device and precision it will use:
+`mps` is PyTorch's backend for Apple-silicon GPUs. Now ask the code which device and precision pre-training will use. These are the same calls `02_pre_training.py` makes: `TrainingConfig.from_json()` reads `config/training_config.json`, and `Runtime.resolve` in [`core/runtime.py`](../core/runtime.py) picks the device:
 
 ```bash
 .venv/bin/python -c "
-from training import device, device_type, dtype, param_dtype, logger_backend
-print(device, device_type, dtype, param_dtype, logger_backend)
+from core.config import TrainingConfig
+from core.runtime import Runtime
+config = TrainingConfig.from_json()
+runtime = Runtime.resolve(config_device=config.device, config_dtype=config.dtype, allow_float16=True,
+                          param_dtype=config.param_dtype)
+print(runtime)
+print(runtime.describe(), '| logger:', config.logger)
 "
 ```
 
 ```
-mps mps bfloat16 torch.float32 auto
+Runtime(device='mps', dtype='bfloat16', param_dtype=torch.float32)
+[runtime] device=mps dtype=bfloat16 (weights float32) | logger: auto
 ```
 
 Read it as: run on the Apple GPU, autocast matrix multiplications to bfloat16, keep the weights in float32, and pick the logger automatically.
@@ -203,8 +214,9 @@ Read it as: run on the Apple GPU, autocast matrix multiplications to bfloat16, k
 ```
 
 ```
-....................................................                     [100%]
-55 passed in 33.25s
+........................................................................ [ 80%]
+..................                                                       [100%]
+90 passed in 36.29s
 ```
 
 `-p no:cacheprovider` stops pytest from writing a `.pytest_cache` folder into the repo. The suite includes the tests for every fix and an end-to-end CPU run of scripts 04–08 on a tiny random model.
@@ -214,7 +226,7 @@ Read it as: run on the Apple GPU, autocast matrix multiplications to bfloat16, k
 **Which logger would a run use right now?**
 
 ```bash
-.venv/bin/python -c "from training.run_logger import choose_backend; print(choose_backend('auto'))"
+.venv/bin/python -c "from core.run_logger import choose_backend; print(choose_backend('auto'))"
 ```
 
 ```
@@ -223,14 +235,14 @@ local
 
 This Mac has `wandb` installed but no W&B login, so runs log to JSONL files. If you run `wandb login` (or export `WANDB_API_KEY`), the same command prints `wandb`.
 
-**What device would each machine pick?** `resolve_device_and_dtype` in [`training/training_config.py`](../training/training_config.py) is a pure function, so you can ask it about hardware you do not have:
+**What device would each machine pick?** `select_device_and_dtype` in [`core/runtime.py`](../core/runtime.py), which `Runtime.resolve` calls, is a pure function, so you can ask it about hardware you do not have:
 
 ```bash
 .venv/bin/python -c "
-from training.training_config import resolve_device_and_dtype as r
-print('DGX (cuda, bf16):', r('cuda', 'bfloat16', cuda=True, cuda_bf16=True, mps=False))
-print('Mac (mps):       ', r('cuda', 'bfloat16', cuda=False, cuda_bf16=False, mps=True))
-print('CPU only:        ', r('cuda', 'bfloat16', cuda=False, cuda_bf16=False, mps=False))
+from core.runtime import select_device_and_dtype as pick
+print('DGX (cuda, bf16):', pick('cuda', 'bfloat16', cuda=True, cuda_bf16=True, mps=False))
+print('Mac (mps):       ', pick('cuda', 'bfloat16', cuda=False, cuda_bf16=False, mps=True))
+print('CPU only:        ', pick('cuda', 'bfloat16', cuda=False, cuda_bf16=False, mps=False))
 "
 ```
 
@@ -261,7 +273,7 @@ CPU only:         ('cpu', 'float32')
 **The DGX GB10** is an NVIDIA Grace Blackwell machine: an Arm (aarch64) CPU and a Blackwell GPU sharing unified memory, running Linux with CUDA. Two things differ from the Mac:
 
 - You need a PyTorch build compiled for CUDA on aarch64. The simplest route is NVIDIA's PyTorch container from the NGC catalogue (`nvcr.io/nvidia/pytorch`), which ships such a build; pick the tag NVIDIA's documentation recommends for your DGX software release. Inside it, install the remaining packages with `pip install -r requirements.txt datasets transformers wandb pytest`; pip sees that the container's torch already satisfies `torch>=2.0.0` and leaves it alone. If you prefer a virtual environment inside the container, create it with `python -m venv --system-site-packages .venv` so it can see the container's torch.
-- The code takes the original CUDA path there: `cuda` with bfloat16 autocast and float32 master weights, as the experiment above shows. Run the same checks: `torch.cuda.is_available()` should be `True`, the `from training import ...` line should start with `cuda cuda bfloat16`, and the 55 tests should pass.
+- The code takes the original CUDA path there: `cuda` with bfloat16 autocast and float32 master weights, as the experiment above shows. Run the same checks: `torch.cuda.is_available()` should be `True`, the `Runtime.resolve` check should print `[runtime] device=cuda dtype=bfloat16 (weights float32)`, and the 90 tests should pass.
 
 You can copy `data/processed_datasets/*.bin` from the Mac instead of re-running `01_data_preparation.py`; Chapter 2 explains the files. Your numbers on the DGX will be your own; this tutorial does not quote DGX timings it has not measured.
 
@@ -269,9 +281,9 @@ You can copy `data/processed_datasets/*.bin` from the Mac instead of re-running 
 
 - The repo is your Gemma 3 270M implementation trained from scratch on TinyStories, extended with SFT, a reward model, PPO, GRPO and an evaluation script.
 - The pipeline is pre-training, then SFT, then RLHF; each stage loads the checkpoint the previous one wrote to `data/models/`.
-- Nine bug fixes are documented in FIXES.md, each with a test; the architecture and tokenizer are untouched.
+- Nine bug fixes are documented in FIXES.md (1–7 with tests); the architecture and tokenizer are untouched, and the later reorganisation into classes changed no result.
 - W&B is optional: without a login, metrics go to JSONL files in `data/models/`.
 - On this Mac, the code runs on the `mps` GPU with bfloat16 autocast; on the DGX it takes the CUDA path.
-- Run every command from the repo root with `.venv/bin/python`; the 55 tests should pass.
+- Run every command from the repo root with `.venv/bin/python`; the 90 tests should pass.
 
 Next: [Chapter 1 — The Gemma 3 architecture](01-architecture.md).
