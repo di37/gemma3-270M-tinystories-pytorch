@@ -34,5 +34,6 @@ def processor_gemma3_tokenizer(example):
 def processor_gpt2_tokenizer(example):
     enc = tiktoken.get_encoding("gpt2")
     ids = enc.encode_ordinary(example['text']) # encode_ordinary ignores any special tokens
+    ids.append(enc.eot_token) # FIX: <|endoftext|> (50256) after every story, so the model learns where stories end
     out = {'ids': ids, 'len': len(ids)}
     return out

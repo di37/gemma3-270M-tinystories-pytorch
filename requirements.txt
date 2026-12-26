@@ -2,3 +2,4 @@ torch>=2.0.0
 tiktoken>=0.4.0
 numpy>=1.21.0
 tqdm>=4.64.0
+huggingface_hub>=0.20.0

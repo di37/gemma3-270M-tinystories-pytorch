@@ -1,0 +1,26 @@
+{
+  "_notes": [
+    "Supervised fine-tuning (04_sft.py). Defaults sized for the 270M model on one large GPU (DGX GB10).",
+    "num_train_examples: 20,000 Instruct records from the start of the train file; examples longer than max_len are dropped (1,492 of 20,000 at 384 tokens), so one epoch = 1,156 steps at batch 16.",
+    "max_len 384: prompt (~50 GPT-2 tokens) + story + EOS fits for ~95% of records (measured on the valid file: 72% fit in 256, 95.5% in 384, 98% in 512). Longer examples are dropped, so every trained story keeps its end-of-text.",
+    "Pre-training uses block_size 512 (FIXES.md section 7), so SFT's 384-token prompt + story and RLHF's prompt + 256 new tokens stay within (or close to) the trained context.",
+    "learning_rate 3e-5 (a third of pre-training's 1e-4): small updates keep the pre-trained language skills. Warmup then cosine to min_lr, the same scheduler as pre-training (training/lr_schedule.py).",
+    "Loss only on response tokens (prompt and padding labelled -100)."
+  ],
+  "train_file": "data/instruct/TinyStories-Instruct-train.txt",
+  "valid_file": "data/instruct/TinyStories-Instruct-valid.txt",
+  "num_train_examples": 20000,
+  "num_eval_examples": 500,
+  "max_len": 384,
+  "batch_size": 16,
+  "epochs": 1,
+  "learning_rate": 3e-5,
+  "min_lr": 3e-6,
+  "warmup_steps": 50,
+  "weight_decay": 0.01,
+  "grad_clip": 1.0,
+  "eval_interval": 250,
+  "seed": 1234,
+  "logger": "auto",
+  "log_path": "data/models/sft_log.jsonl"
+}

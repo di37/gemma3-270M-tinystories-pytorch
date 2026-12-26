@@ -1,0 +1,26 @@
+{
+  "_notes": [
+    "GRPO (07_grpo.py): group_size responses per prompt; advantage = (reward - group mean) / (group std + eps), shared by every token of a response; clipped loss + kl_coef * KL(pi || pi_ref); no value head.",
+    "prompts_per_step 4 x group_size 4 = 16 responses per step (twice PPO's 8): the group is the baseline, so it needs several samples per prompt.",
+    "Same prompt slice, sampling, learning rate and KL strength as PPO so the two can be compared fairly; grpo_epochs 2 matches ppo_epochs.",
+    "Rewards are raw reward-model scores (no KL in the reward; KL is in the loss)."
+  ],
+  "train_file": "data/instruct/TinyStories-Instruct-train.txt",
+  "prompt_skip": 40000,
+  "num_prompts": 5000,
+  "prompts_per_step": 4,
+  "group_size": 4,
+  "max_steps": 500,
+  "max_new_tokens": 256,
+  "temperature": 1.0,
+  "top_k": 50,
+  "learning_rate": 2e-6,
+  "kl_coef": 0.05,
+  "clip_eps": 0.2,
+  "grpo_epochs": 2,
+  "grad_clip": 1.0,
+  "save_every": 50,
+  "seed": 1234,
+  "logger": "auto",
+  "log_path": "data/models/grpo_log.jsonl"
+}

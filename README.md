@@ -61,7 +61,7 @@ gemma3-270m/
 │   └── model_config.py         # Model configuration loader
 ├── block/                      # Transformer building blocks
 │   ├── attention.py            # Grouped Query Attention
-│   ├── feedforward.py          # ReLU feedforward network
+│   ├── feedforward.py          # GeGLU feedforward network (gated GELU)
 │   ├── transformer.py          # Transformer block with dual norm
 │   ├── rope.py                 # Rotary position embeddings
 │   └── rms_norm.py             # RMS normalization
@@ -94,14 +94,14 @@ gemma3-270m/
 - **Learning Rate**: 1e-4 with cosine annealing
 - **Warmup Steps**: 1,000
 - **Max Iterations**: 150,000
-- **Batch Size**: 32
-- **Block Size**: 128 tokens
+- **Batch Size**: 8 (was 32; same tokens per update)
+- **Block Size**: 512 tokens (was 128; whole stories fit, see FIXES.md)
 - **Gradient Accumulation**: 32 steps
 - **Mixed Precision**: bfloat16
 - **Optimizer**: AdamW with β₁=0.9, β₂=0.95, weight decay=0.1
 
 ### Training Features
-- Weights & Biases integration for experiment tracking
+- Weights & Biases integration for experiment tracking (optional: without a W&B login, logs go to `data/models/train_log.jsonl`)
 - Gradient clipping (max norm 0.5)
 - Best model checkpointing based on validation loss
 - Mixed precision training with automatic scaling
@@ -118,13 +118,65 @@ This downloads the TinyStories dataset and preprocesses it into binary format.
 ```python
 python 02_pre_training.py
 ```
-Trains the model with W&B logging. Requires W&B account and login.
+Trains the model with W&B logging when you are logged in to W&B, otherwise logs to `data/models/train_log.jsonl`. Rerunning the script resumes from `data/models/training_state.pt`. See [FIXES.md](FIXES.md) for all changes to the original training code.
 
 ### Inference
 Open `03_inference.ipynb` in Jupyter to:
 - Load trained model checkpoints
 - Generate text completions
 - Test instruction following
+
+## Alignment stages
+
+After pre-training, scripts 04–08 turn the story model into one that follows instructions, then align it with a reward model. Their code is in `alignment/`, built around the unchanged baseline model. The task comes from [TinyStoriesInstruct](https://huggingface.co/datasets/roneneldan/TinyStoriesInstruct). Its two text files are downloaded to `data/instruct/` on first use (train 2.7 GB, valid 27 MB). Every prompt uses one short template:
+
+```
+Write a story.
+Words: <required words>
+Features: <e.g. Dialogue, BadEnding>
+Summary: <one sentence>
+Story:
+```
+
+Only the fields a record has are listed. The response is the story followed by `<|endoftext|>` (id 50256, also used for padding).
+
+| Script | Config | Reads | Writes | What it does |
+|---|---|---|---|---|
+| `04_sft.py` | `config/sft_config.json` | `best_model_params.pt` | `sft_model.pt` | Supervised fine-tuning on prompt → story pairs. The loss covers response tokens only. |
+| `05_reward_model.py` | `config/reward_config.json` | `sft_model.pt` | `reward_model.pt` | SFT backbone plus a linear score head on the last real token, trained with a Bradley–Terry loss. Each pair sets the record's own story against a damaged version: another record's story, the story cut short, or its sentences shuffled. Prints held-out accuracy for each type. |
+| `06_ppo.py` | `config/ppo_config.json` | `sft_model.pt`, `reward_model.pt` | `ppo_policy.pt` | PPO with a value head on detached hidden states, a frozen SFT reference, a per-token KL penalty, GAE and a clipped loss. |
+| `07_grpo.py` | `config/grpo_config.json` | `sft_model.pt`, `reward_model.pt` | `grpo_policy.pt` | GRPO: several samples per prompt, with each one's advantage measured against its group. No value head; the KL term is part of the loss. |
+| `08_evaluate.py` | `config/eval_config.json` | all of the above | `eval_results.json` | Runs SFT, PPO and GRPO on the same held-out prompts. Reports reward-model score, required-word coverage, end-of-text rate, length and distinct-1/2, then prints samples side by side. |
+
+All checkpoints live in `data/models/`. Each JSON config explains its defaults in a `_notes` key; they are sized for the 270M model on one large GPU. Every script accepts:
+
+- `--config` and `--model_config`
+- `--device {auto,cuda,mps,cpu}`; `auto` picks CUDA, then the Apple GPU, then the CPU
+- input and output checkpoint paths
+- `--limit` (number of examples or prompts) and, except evaluation, `--max_steps`, for quick runs
+
+Weights stay in float32, and GPU forward passes use bf16 autocast. Logging goes to W&B when you are logged in, otherwise to `data/models/<stage>_log.jsonl`.
+
+```bash
+python 04_sft.py
+python 05_reward_model.py
+python 06_ppo.py
+python 07_grpo.py
+python 08_evaluate.py
+# quick smoke run of a single stage, e.g.
+python 06_ppo.py --max_steps 3 --limit 50
+```
+
+The baseline model has no KV cache, so every RL step regenerates each sequence one token at a time, and sampling takes most of the step. Measured on an Apple M4 Max with the 270M config and random weights:
+
+| Setting | Apple GPU (`mps`) | CPU |
+|---|---|---|
+| 2 prompts, 64 new tokens | ≈2.5 s | ≈6.2 s |
+| 8 prompts, 256 new tokens (the shipped PPO setting) | ≈30 s, about 94% of it sampling | not measured |
+
+On a Mac, use `--device mps` (the `auto` default) at this model size.
+
+Tests: `python -m pytest -q tests`. This includes an end-to-end CPU run of 04–08 on a tiny random model.
 
 ## Requirements
 

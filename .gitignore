@@ -205,3 +205,10 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# Generated data and checkpoints (large)
+data/processed_datasets/*.bin
+data/models/*.pt
+data/models/*.jsonl
+data/instruct/
+data/models/*.json

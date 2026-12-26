@@ -25,10 +25,29 @@ block_size = training_config["block_size"] #changed from 64, capture longer rang
 
 gradient_accumulation_steps = training_config["gradient_accumulation_steps"] # reduced from 50
 
-device = training_config["device"] if torch.cuda.is_available() else "cpu"
-device_type = 'cuda' if 'cuda' in device else 'cpu' # for later use in torch.autocast
+def resolve_device_and_dtype(config_device, config_dtype, cuda, cuda_bf16, mps):
+    """(device, autocast dtype). FIX: adds Apple-silicon GPUs (mps), which support bfloat16;
+    the CPU runs plain float32 (no autocast)."""
+    if cuda:
+        return config_device, (config_dtype if cuda_bf16 else 'float16')  # float16 uses a GradScaler
+    if mps:
+        return 'mps', 'bfloat16'
+    return 'cpu', 'float32'
+
+
+device, dtype = resolve_device_and_dtype(
+    training_config["device"], training_config["dtype"],
+    cuda=torch.cuda.is_available(),
+    cuda_bf16=torch.cuda.is_available() and torch.cuda.is_bf16_supported(),
+    mps=torch.backends.mps.is_available(),
+)
+device_type = 'cuda' if 'cuda' in device else device # for later use in torch.autocast
 # note: float16 data type will automatically use a GradScaler
 
-dtype = training_config["dtype"] if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else 'float16' # 'float32', 'bfloat16', or 'float16', the latter will auto implement a GradScaler
 ptdtype = {'float32': torch.float32, 'bfloat16': torch.bfloat16, 'float16': torch.float16}[dtype]
-ctx = nullcontext() if device == 'cpu' else torch.amp.autocast(device_type=device, dtype=ptdtype)
+ctx = nullcontext() if device == 'cpu' else torch.amp.autocast(device_type=device_type, dtype=ptdtype)
+
+# FIX: parameters (master weights) stay in float32 ("ptdtype" in training_config.json); autocast
+# runs the matmuls in bfloat16. Weights stored in bf16 lose most AdamW updates to rounding.
+param_dtype = {'float32': torch.float32, 'bfloat16': torch.bfloat16}[training_config.get("ptdtype", "float32")]
+logger_backend = training_config.get("logger", "auto")  # "auto" | "wandb" | "local"

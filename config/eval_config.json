@@ -1,0 +1,16 @@
+{
+  "_notes": [
+    "Evaluation (08_evaluate.py): the same held-out prompts (valid file, records that list Words), the same seed and the same sampling settings for every checkpoint.",
+    "Reward-model score is what PPO/GRPO optimise; word coverage, end-of-text rate, length and distinct-n do not come from the reward model, so reward hacking shows up as RM score up while they go down.",
+    "temperature 0.8 / top_k 50: slightly sharper than training rollouts, the usual setting for showing samples."
+  ],
+  "valid_file": "data/instruct/TinyStories-Instruct-valid.txt",
+  "num_prompts": 200,
+  "batch_size": 8,
+  "max_new_tokens": 256,
+  "temperature": 0.8,
+  "top_k": 50,
+  "num_samples_to_print": 3,
+  "seed": 2024,
+  "out": "data/models/eval_results.json"
+}
