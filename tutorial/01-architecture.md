@@ -12,29 +12,31 @@ Every later stage trains or samples this one network. Pre-training fits its weig
 
 A decoder-only transformer turns a sequence of token ids into, at every position, a score for every possible next token. Gemma 3 follows that recipe with a few choices of its own. This is the path one batch takes through [`architecture/gemma3.py`](../architecture/gemma3.py) (`Gemma3Model`). The model splits it in two public steps: `hidden_states(input_ids)` runs everything up to and including the final norm, and `logits(hidden)` applies the output head; `forward` is `logits(hidden_states(x))` plus an optional loss.
 
-```
-token ids (B, T)
-   |  tok_emb, then multiply by sqrt(640) = 25.3
-   v
-x (B, T, 640) ---> 18 x TransformerBlock -------------------------------------------+
-                   layers 1-5 sliding, 6 global, 7-11 sliding, 12 global,           |
-                   13-17 sliding, 18 global                                         |
-                                                                                    v
-                                                      final_norm (RMSNorm), out_head (Linear 640 -> 50,257)
-                                                                                    |
-                                                                                    v
-                                                                         logits (B, T, 50257)
+```mermaid
+flowchart TD
+    ids["token ids (B, T)"]
+    subgraph hs["hidden_states(input_ids)"]
+        emb["tok_emb, then multiply by sqrt(640) = 25.3"]
+        x["x (B, T, 640)"]
+        blocks["18 x TransformerBlock<br/>layers 1-5 sliding, 6 global, 7-11 sliding, 12 global,<br/>13-17 sliding, 18 global"]
+        norm["final_norm (RMSNorm)"]
+    end
+    subgraph lg["logits(hidden)"]
+        head["out_head (Linear 640 -> 50,257)"]
+    end
+    logits["logits (B, T, 50257)"]
+    ids --> emb --> x --> blocks --> norm --> head --> logits
 ```
 
 Inside each block the residual stream `x` passes through two sub-layers, each wrapped in a norm before and after (the "sandwich"):
 
-```
-x --+--> input_layernorm --> attention --> post_attention_layernorm --(+)--> x
-    |                                                                  ^
-    +------------------------------------------------------------------+
-x --+--> pre_feedforward_layernorm --> GeGLU feed-forward --> post_feedforward_layernorm --(+)--> x
-    |                                                                                         ^
-    +-----------------------------------------------------------------------------------------+
+```mermaid
+flowchart TD
+    x0(["x"]) --> n1["input_layernorm"] --> att["attention"] --> n2["post_attention_layernorm"] --> add1(("+"))
+    x0 -->|"residual"| add1
+    add1 --> n3["pre_feedforward_layernorm"] --> ff["GeGLU feed-forward"] --> n4["post_feedforward_layernorm"] --> add2(("+"))
+    add1 -->|"residual"| add2
+    add2 --> x2(["x"])
 ```
 
 The shape comes from [`config/model_config.json`](../config/model_config.json):

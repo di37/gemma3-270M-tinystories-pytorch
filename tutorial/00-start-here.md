@@ -20,37 +20,39 @@ Modern chat models are built in three stages. Each stage starts from the weights
 
 This is how the checkpoints flow between the scripts. Everything is written under `data/`.
 
-```
-  Hugging Face: roneneldan/TinyStories
-        |
-        |  01_data_preparation.py
-        v
-  data/processed_datasets/train.bin, validation.bin      (uint16 token ids)
-        |
-        |  02_pre_training.py          (also writes training_state.pt, train_log.jsonl)
-        v
-  data/models/best_model_params.pt  ------------------>  03_inference.ipynb
-        |
-        |  04_sft.py   <-- data/instruct/TinyStories-Instruct-{train,valid}.txt
-        v                  (downloaded on first use)
-  data/models/sft_model.pt
-        |
-        +---------------------------+------------------------+
-        |                           |                        |
-        |  05_reward_model.py       |                        |
-        v                           |                        |
-  data/models/reward_model.pt ------+-----------+            |
-        |                           |           |            |
-        |                           v           v            v
-        |                      06_ppo.py                07_grpo.py
-        |                           |                        |
-        |                           v                        v
-        |              data/models/ppo_policy.pt   data/models/grpo_policy.pt
-        |                           |                        |
-        +-------------------------> 08_evaluate.py <---------+   (also reads sft_model.pt)
-                                    |
-                                    v
-                          data/models/eval_results.json
+```mermaid
+flowchart TD
+    hf["Hugging Face: roneneldan/TinyStories"]
+    bins["data/processed_datasets/train.bin, validation.bin<br/>(uint16 token ids)"]
+    pre["data/models/best_model_params.pt"]
+    nb["03_inference.ipynb"]
+    inst["data/instruct/TinyStories-Instruct-{train,valid}.txt<br/>(downloaded on first use)"]
+    sft["data/models/sft_model.pt"]
+    rm["data/models/reward_model.pt"]
+    ppo["06_ppo.py"]
+    grpo["07_grpo.py"]
+    ppop["data/models/ppo_policy.pt"]
+    grpop["data/models/grpo_policy.pt"]
+    ev["08_evaluate.py"]
+    res["data/models/eval_results.json"]
+
+    hf -->|"01_data_preparation.py"| bins
+    bins -->|"02_pre_training.py<br/>(also writes training_state.pt, train_log.jsonl)"| pre
+    pre --> nb
+    pre -->|"04_sft.py"| sft
+    inst -->|"04_sft.py"| sft
+    sft -->|"05_reward_model.py"| rm
+    sft --> ppo
+    rm --> ppo
+    sft --> grpo
+    rm --> grpo
+    ppo --> ppop
+    grpo --> grpop
+    ppop --> ev
+    grpop --> ev
+    rm --> ev
+    sft -.->|"also reads"| ev
+    ev --> res
 ```
 
 The roadmap:

@@ -80,10 +80,13 @@ Module initialization file for clean imports.
 
 ## Architecture Flow
 
-```
-Input → TransformerBlock:
-    ├─→ [Residual] → InputLayerNorm → Attention → PostAttnNorm → Add
-    └─→ [Residual] → PreFFNorm → FeedForward → PostFFNorm → Add → Output
+```mermaid
+flowchart TD
+    inp(["Input"]) --> n1["InputLayerNorm"] --> att["Attention"] --> n2["PostAttnNorm"] --> add1(("Add"))
+    inp -->|"residual"| add1
+    add1 --> n3["PreFFNorm"] --> ff["FeedForward"] --> n4["PostFFNorm"] --> add2(("Add"))
+    add1 -->|"residual"| add2
+    add2 --> out(["Output"])
 ```
 
 ## Key Design Principles
