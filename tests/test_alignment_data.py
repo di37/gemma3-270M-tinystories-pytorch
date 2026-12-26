@@ -11,7 +11,7 @@ from alignment_fixtures import EOS, SAMPLE_TEXT
 # ---------- parsing TinyStories-Instruct ----------
 
 def test_parse_records_skips_headless_fragment_and_reads_every_field():
-    from alignment.instruct import parse_records
+    from alignment.data.instruct import parse_records
     records = parse_records(SAMPLE_TEXT)
     assert len(records) == 3                      # the leading fragment has no Story: and is skipped
 
@@ -25,7 +25,7 @@ def test_parse_records_skips_headless_fragment_and_reads_every_field():
 
 
 def test_parse_records_handles_summary_after_story_and_inline_story():
-    from alignment.instruct import parse_records
+    from alignment.data.instruct import parse_records
     _, second, third = parse_records(SAMPLE_TEXT)
     assert second["words"] == ["escape", "war", "tall"]
     assert second["features"] == ["Dialogue", "BadEnding"]
@@ -37,7 +37,7 @@ def test_parse_records_handles_summary_after_story_and_inline_story():
 
 
 def test_load_records_streams_with_skip_limit_and_word_filter(tmp_path):
-    from alignment.instruct import load_records
+    from alignment.data.instruct import load_records
     path = tmp_path / "sample.txt"
     path.write_text(SAMPLE_TEXT)
     assert [r["words"] for r in load_records(path)] == [[], ["escape", "war", "tall"], ["meet", "waffle", "new"]]
@@ -49,7 +49,7 @@ def test_load_records_streams_with_skip_limit_and_word_filter(tmp_path):
 # ---------- prompt / response formatting ----------
 
 def test_prompt_lists_only_present_fields_in_fixed_order():
-    from alignment.instruct import format_prompt
+    from alignment.data.instruct import format_prompt
     record = {"words": ["dog", "ball"], "features": ["Dialogue"], "summary": "A dog plays.", "story": "x"}
     assert format_prompt(record) == (
         "Write a story.\nWords: dog, ball\nFeatures: Dialogue\nSummary: A dog plays.\nStory:"
@@ -58,7 +58,7 @@ def test_prompt_lists_only_present_fields_in_fixed_order():
 
 
 def test_response_is_space_story_end_of_text():
-    from alignment.instruct import encode_response, format_response, get_tokenizer
+    from alignment.data.instruct import encode_response, format_response, get_tokenizer
     assert format_response("The end.") == " The end.<|endoftext|>"
     enc = get_tokenizer()
     ids = encode_response(enc, "The end.")
@@ -69,7 +69,7 @@ def test_response_is_space_story_end_of_text():
 # ---------- SFT label masking ----------
 
 def test_sft_labels_mask_prompt_and_keep_response_with_eos():
-    from alignment.sft_data import build_sft_example
+    from alignment.data.sft import build_sft_example
     ids, labels = build_sft_example([11, 12, 13], [21, 22, EOS], max_len=10)
     assert ids == [11, 12, 13, 21, 22, EOS]
     assert labels == [-100, -100, -100, 21, 22, EOS]
@@ -77,7 +77,7 @@ def test_sft_labels_mask_prompt_and_keep_response_with_eos():
 
 
 def test_sft_collate_pads_inputs_with_eos_and_labels_with_ignore_index():
-    from alignment.sft_data import build_sft_example, collate_sft
+    from alignment.data.sft import build_sft_example, collate_sft
     a = build_sft_example([1, 2], [3, EOS], max_len=10)
     b = build_sft_example([1], [3, 4, 5, EOS], max_len=10)
     ids, labels = collate_sft([a, b])
@@ -86,7 +86,7 @@ def test_sft_collate_pads_inputs_with_eos_and_labels_with_ignore_index():
 
 
 def test_sft_loss_is_cross_entropy_on_response_tokens_only():
-    from alignment.sft_data import sft_loss
+    from alignment.data.sft import sft_loss
     torch.manual_seed(0)
     logits = torch.randn(1, 5, 50257)
     labels = torch.tensor([[-100, -100, 7, 8, -100]])
@@ -101,7 +101,7 @@ STORY = 'Tom had a red ball. "Look!" he said.\nThe ball rolled away. Tom found i
 
 
 def test_split_sentences_handles_quotes_and_newlines():
-    from alignment.preferences import split_sentences
+    from alignment.data.preferences import split_sentences
     assert split_sentences(STORY) == [
         "Tom had a red ball.", '"Look!" he said.', "The ball rolled away.",
         "Tom found it under a tree.", "He was happy.",
@@ -109,7 +109,7 @@ def test_split_sentences_handles_quotes_and_newlines():
 
 
 def test_truncated_story_is_a_shorter_prefix_ending_at_a_sentence_boundary():
-    from alignment.preferences import split_sentences, truncate_story
+    from alignment.data.preferences import split_sentences, truncate_story
     for seed in range(20):
         cut = truncate_story(STORY, random.Random(seed))
         assert len(cut) < len(STORY) and STORY.startswith(cut)
@@ -119,7 +119,7 @@ def test_truncated_story_is_a_shorter_prefix_ending_at_a_sentence_boundary():
 
 
 def test_shuffled_story_is_a_different_permutation_of_the_sentences():
-    from alignment.preferences import shuffle_story, split_sentences
+    from alignment.data.preferences import shuffle_story, split_sentences
     for seed in range(20):
         mixed = shuffle_story(STORY, random.Random(seed))
         assert mixed != STORY
@@ -129,14 +129,14 @@ def test_shuffled_story_is_a_different_permutation_of_the_sentences():
 
 
 def test_other_story_comes_from_a_different_record():
-    from alignment.preferences import other_story
+    from alignment.data.preferences import other_story
     records = [{"story": f"Story number {i}."} for i in range(5)]
     for seed in range(20):
         assert other_story(records, 2, random.Random(seed)) != records[2]["story"]
 
 
 def test_build_pairs_follow_the_mix_and_fall_back_for_one_sentence_stories():
-    from alignment.preferences import build_pairs
+    from alignment.data.preferences import build_pairs
     records = [{"words": [], "features": [], "summary": None, "story": STORY} for _ in range(30)]
     records += [{"words": [], "features": [], "summary": None, "story": "Just one sentence."}]
     only_shuffle = build_pairs(records, random.Random(0), {"shuffled": 1.0})

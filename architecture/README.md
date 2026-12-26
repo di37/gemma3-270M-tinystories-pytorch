@@ -17,16 +17,16 @@ The core Gemma3Model class implementation featuring:
 Key components:
 - `__init__`: Initializes model layers, embeddings, and precomputes RoPE parameters
 - `_create_masks`: Generates causal and sliding window attention masks
-- `forward`: Main forward pass with optional loss computation
-- `generate`: Autoregressive text generation with temperature and top-k sampling
-
-### `model_config.py`
-Configuration loader that reads model hyperparameters from `config/model_config.json`.
+- `hidden_states`: Embeddings, all blocks and the final norm, `(B, T, emb_dim)`; the reward model and the PPO value head read these
+- `logits`: The output head applied to `hidden_states`, `(B, T, vocab_size)`
+- `forward`: `logits(hidden_states(x))` with optional loss computation
+- `generate`: Autoregressive text generation with temperature and top-k sampling; `temperature=0` is greedy and `eos_id` stops early
 
 ### `__init__.py`
 Module initialization that exports:
-- `model_config`: Dictionary containing all model hyperparameters
 - `Gemma3Model`: The main model class
+- `load_model_config()`: Reads `config/model_config.json` into a new dict (from `core/config.py`)
+- `model_config`: Still importable for the notebook; read from the JSON file on first access, a fresh dict each time
 
 ## Model Architecture Details
 
@@ -59,11 +59,11 @@ This dual approach allows different attention patterns to use position encodings
 ## Usage Example
 
 ```python
-from architecture import Gemma3Model, model_config
+from architecture import Gemma3Model, load_model_config
 import torch
 
-# Initialize model
-model = Gemma3Model(model_config)
+# Initialize model (the JSON stores the dtype as a name; the model needs a torch dtype)
+model = Gemma3Model(load_model_config(dtype=torch.float32))
 
 # Forward pass
 input_ids = torch.randint(0, 50257, (2, 128))  # batch_size=2, seq_len=128

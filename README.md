@@ -53,31 +53,52 @@ This trade-off prioritizes training efficiency and accessibility while maintaini
 
 ```
 gemma3-270m/
-├── 01_data_preparation.py      # Data preprocessing and tokenization
-├── 02_pre_training.py          # Model training script with W&B logging
+├── 01_data_preparation.py      # Data preparation (TinyStoriesPreparer)
+├── 02_pre_training.py          # Pre-training (PreTrainer), W&B or local logging, resume
 ├── 03_inference.ipynb          # Inference and generation notebook
+├── 04_sft.py ... 08_evaluate.py  # Alignment stages (see "Alignment stages" below)
 ├── architecture/               # Model architecture implementation
-│   ├── gemma3.py               # Main Gemma3Model class
-│   └── model_config.py         # Model configuration loader
+│   └── gemma3.py               # Gemma3Model (hidden_states, logits, forward, generate)
 ├── block/                      # Transformer building blocks
 │   ├── attention.py            # Grouped Query Attention
 │   ├── feedforward.py          # GeGLU feedforward network (gated GELU)
 │   ├── transformer.py          # Transformer block with dual norm
 │   ├── rope.py                 # Rotary position embeddings
 │   └── rms_norm.py             # RMS normalization
+├── core/                       # Shared by pre-training and alignment
+│   ├── config.py               # JSON config loading, TrainingConfig
+│   ├── runtime.py              # Runtime: device and precision
+│   ├── run_logger.py           # RunLogger: W&B or local JSONL
+│   ├── io.py                   # atomic_torch_save
+│   └── sampling.py             # sample_next: temperature / top-k / greedy
 ├── config/                     # Configuration files
 │   ├── model_config.json       # Model hyperparameters
-│   └── training_config.json    # Training hyperparameters
-├── data_processor/             # Data processing utilities
+│   ├── training_config.json    # Pre-training hyperparameters
+│   └── {sft,reward,ppo,grpo,eval}_config.json  # Alignment stages
+├── data_processor/             # Data processing
+│   ├── preparer.py             # TinyStoriesPreparer: download, tokenize, write .bin files
 │   └── process.py              # Tokenization functions
-├── training/                   # Training utilities
-│   ├── get_batch.py            # Batch generation
-│   ├── loss.py                 # Loss estimation
-│   └── training_config.py      # Training configuration
+├── training/                   # Pre-training
+│   ├── pre_trainer.py          # PreTrainer: the training loop
+│   ├── batching.py             # MemmapBatcher: get_batch
+│   ├── loss.py                 # LossEstimator: estimate_loss
+│   ├── checkpoint.py           # TrainingCheckpoint, TrainingState (resume)
+│   └── lr_schedule.py          # build_lr_scheduler: warmup + cosine
+├── alignment/                  # SFT, reward model, PPO, GRPO, evaluation
+│   ├── cli.py                  # Command-line arguments of scripts 04-08
+│   ├── data/                   # Instruct records, prompt template, SFT examples, preference pairs
+│   ├── models/                 # RewardModel, PolicyWithValue, checkpoint files
+│   ├── rl/                     # Sampling, rollouts, PPO and GRPO maths
+│   ├── trainers/               # BaseTrainer, SFTTrainer, RewardModelTrainer, PPOTrainer, GRPOTrainer
+│   └── evaluation/             # Evaluator, metrics
+├── scripts/golden_master.py    # Records every stage's numbers to prove a refactor changed nothing
+├── tests/                      # pytest suite
 └── data/                       # Data storage
     ├── models/                 # Saved model checkpoints
     └── processed_datasets/     # Processed training data
 ```
+
+[ARCHITECTURE.md](ARCHITECTURE.md) maps every package to its responsibilities and main classes.
 
 ## Training Details
 
@@ -128,7 +149,7 @@ Open `03_inference.ipynb` in Jupyter to:
 
 ## Alignment stages
 
-After pre-training, scripts 04–08 turn the story model into one that follows instructions, then align it with a reward model. Their code is in `alignment/`, built around the unchanged baseline model. The task comes from [TinyStoriesInstruct](https://huggingface.co/datasets/roneneldan/TinyStoriesInstruct). Its two text files are downloaded to `data/instruct/` on first use (train 2.7 GB, valid 27 MB). Every prompt uses one short template:
+After pre-training, scripts 04–08 turn the story model into one that follows instructions, then align it with a reward model. Their code is in `alignment/` (one trainer class per stage, see [ARCHITECTURE.md](ARCHITECTURE.md)), built around the baseline model. The task comes from [TinyStoriesInstruct](https://huggingface.co/datasets/roneneldan/TinyStoriesInstruct). Its two text files are downloaded to `data/instruct/` on first use (train 2.7 GB, valid 27 MB). Every prompt uses one short template:
 
 ```
 Write a story.
@@ -176,7 +197,7 @@ The baseline model has no KV cache, so every RL step regenerates each sequence o
 
 On a Mac, use `--device mps` (the `auto` default) at this model size.
 
-Tests: `python -m pytest -q tests`. This includes an end-to-end CPU run of 04–08 on a tiny random model.
+Tests: `python -m pytest -q tests`. This includes an end-to-end CPU run of 04–08 on a tiny random model. Lint: `ruff check .` (settings in `ruff.toml`).
 
 ## Requirements
 

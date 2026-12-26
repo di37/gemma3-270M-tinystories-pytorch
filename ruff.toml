@@ -1,0 +1,6 @@
+# Lint settings for `ruff check` (pyflakes, pycodestyle, bugbear).
+line-length = 120
+extend-exclude = ["tutorial", "*.ipynb"]   # the notebook keeps its original cells
+
+[lint]
+select = ["F", "E", "W", "B"]

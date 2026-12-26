@@ -74,29 +74,22 @@ Benefits:
 ## Loading Data
 
 ### During Training
-Data is loaded using memory-mapped arrays:
+Data is loaded using memory-mapped arrays (`training/batching.py: MemmapBatcher.get_batch`):
 ```python
-def get_batch(split, block_size, batch_size, device):
-    if split == 'train':
-        data = np.memmap('data/processed_datasets/train.bin', dtype=np.uint16, mode='r')
-    else:
-        data = np.memmap('data/processed_datasets/validation.bin', dtype=np.uint16, mode='r')
-    
-    # Random sampling
-    ix = torch.randint(len(data) - block_size, (batch_size,))
-    # Create batch
-    x = torch.stack([torch.from_numpy(data[i:i+block_size]) for i in ix])
-    y = torch.stack([torch.from_numpy(data[i+1:i+1+block_size]) for i in ix])
-    return x, y
+from training import MemmapBatcher
+
+batcher = MemmapBatcher(block_size=512, batch_size=8, device="cpu", device_type="cpu")
+x, y = batcher.get_batch("train")   # "train" -> train.bin, anything else -> validation.bin
+# x: (8, 512) random windows; y: the same windows shifted by one token
 ```
 
 ### Loading Model Checkpoints
 ```python
 import torch
-from architecture import Gemma3Model, model_config
+from architecture import Gemma3Model, load_model_config
 
-# Initialize model
-model = Gemma3Model(model_config)
+# Initialize model (float32 weights, as pre-training stores them)
+model = Gemma3Model(load_model_config(dtype=torch.float32))
 
 # Load checkpoint
 checkpoint = torch.load('data/models/best_model_params.pt')

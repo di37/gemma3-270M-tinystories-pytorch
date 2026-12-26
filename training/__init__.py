@@ -1,6 +1,20 @@
-from .get_batch import get_batch
-from .loss import estimate_loss
-from .training_config import learning_rate, max_iters, warmup_steps, min_lr, eval_iters, batch_size, block_size, gradient_accumulation_steps, device, device_type, dtype, ctx, param_dtype, logger_backend
-from .lr_schedule import build_lr_scheduler
-from .run_logger import RunLogger
-from .checkpoint import save_training_state, load_training_state, TRAINING_STATE_PATH
+"""Pre-training of the Gemma 3 model on TinyStories (used by ``02_pre_training.py``).
+
+Exports:
+    PreTrainer: the training loop (evaluation, best-model save, accumulation, resume).
+    MemmapBatcher: random windows from ``data/processed_datasets/*.bin`` (``get_batch``).
+    LossEstimator: mean train / validation loss over random batches (``estimate_loss``).
+    TrainingCheckpoint, TrainingState: the resumable ``data/models/training_state.pt``.
+    build_lr_scheduler: warmup + cosine schedule, also used by SFT and the reward model.
+"""
+
+from training.batching import MemmapBatcher
+from training.checkpoint import TRAINING_STATE_PATH, TrainingCheckpoint, TrainingState
+from training.loss import LossEstimator
+from training.lr_schedule import build_lr_scheduler
+from training.pre_trainer import BEST_MODEL_PATH, PreTrainer
+
+__all__ = [
+    "BEST_MODEL_PATH", "TRAINING_STATE_PATH", "LossEstimator", "MemmapBatcher", "PreTrainer",
+    "TrainingCheckpoint", "TrainingState", "build_lr_scheduler",
+]

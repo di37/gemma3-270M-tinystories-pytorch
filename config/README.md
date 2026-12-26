@@ -55,22 +55,21 @@ Defines training hyperparameters and optimization settings.
 **Hardware Settings:**
 - `device`: "cuda" - Target device for training
 - `dtype`: "bfloat16" - Training precision
-- `ptdtype`: "float32" - PyTorch tensor dtype
+- `ptdtype`: "float32" - Dtype of the stored (master) weights
+- `logger`: "auto" - `auto` (W&B when logged in, else `data/models/train_log.jsonl`), `wandb` or `local`
 
 ## Usage
 
-The configuration files are loaded by their respective Python modules:
+The files are read by `core/config.py` when a script asks for them (never at import time). Each loader
+returns a new object, so no stage can change another stage's settings:
 
 ```python
-# Model configuration loading (in architecture/model_config.py)
-import json
+import torch
+from core.config import TrainingConfig, load_json_config, load_model_config
 
-with open('config/model_config.json', 'r') as f:
-    model_config = json.load(f)
-
-# Training configuration loading (in training/training_config.py)
-with open('config/training_config.json', 'r') as f:
-    training_config = json.load(f)
+model_config = load_model_config(dtype=torch.float32)          # dict for Gemma3Model (weights in float32)
+training_config = TrainingConfig.from_json()                   # frozen dataclass; unknown keys are rejected
+sft_config = load_json_config("config/sft_config.json")        # alignment stages: dict without "_notes"
 ```
 
 ## Configuration Philosophy

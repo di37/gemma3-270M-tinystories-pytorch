@@ -1,11 +1,24 @@
-import os, sys
-from os.path import dirname as up
-
-sys.path.append(os.path.abspath(os.path.join(up(__file__), os.pardir)))
+"""Rotary position embeddings (RoPE): pure functions, no learned parameters."""
 
 import torch
 
-def compute_rope_params(head_dim, theta_base=10_000, context_length=4096, dtype=torch.float32):
+
+def compute_rope_params(head_dim: int, theta_base: float = 10_000, context_length: int = 4096,
+                        dtype: torch.dtype = torch.float32) -> tuple[torch.Tensor, torch.Tensor]:
+    """Precomputes the cosine and sine tables for every position.
+
+    Args:
+        head_dim: Size of one attention head; must be even.
+        theta_base: RoPE base (10,000 for Gemma's local layers, 1,000,000 for its global ones).
+        context_length: Number of positions to precompute.
+        dtype: Dtype of the position and frequency arithmetic.
+
+    Returns:
+        ``(cos, sin)``, each of shape ``(context_length, head_dim)``.
+
+    Raises:
+        AssertionError: If ``head_dim`` is odd.
+    """
     assert head_dim % 2 == 0, "Embedding dimension must be even"
 
     # Compute the inverse frequencies
@@ -27,8 +40,20 @@ def compute_rope_params(head_dim, theta_base=10_000, context_length=4096, dtype=
     return cos, sin
 
 
-def apply_rope(x, cos, sin):
-    # x: (batch_size, num_heads, seq_len, head_dim)
+def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Rotates queries or keys by their position.
+
+    Args:
+        x: Queries or keys of shape ``(B, num_heads, T, head_dim)``.
+        cos: Cosine table of shape ``(context_length, head_dim)`` from ``compute_rope_params``.
+        sin: Sine table of the same shape.
+
+    Returns:
+        The rotated tensor, same shape and dtype as ``x``.
+
+    Raises:
+        AssertionError: If ``head_dim`` is odd.
+    """
     batch_size, num_heads, seq_len, head_dim = x.shape
     assert head_dim % 2 == 0, "Head dimension must be even"
 

@@ -1,19 +1,52 @@
-import os, sys
-from os.path import dirname as up
-
-sys.path.append(os.path.abspath(os.path.join(up(__file__), os.pardir)))
+"""Grouped-query attention with optional QK-norm and RoPE, as used by Gemma 3."""
 
 import torch
 import torch.nn as nn
+
 from block.rms_norm import RMSNorm
 from block.rope import apply_rope
 
 
 class GroupedQueryAttention(nn.Module):
+    """Causal self-attention where groups of query heads share one key/value head.
+
+    With ``num_kv_groups == 1`` (Gemma 3 270M) every query head shares the same keys and values,
+    i.e. multi-query attention.
+
+    Attributes:
+        num_heads: Number of query heads.
+        num_kv_groups: Number of key/value heads.
+        group_size: Query heads per key/value head.
+        head_dim: Size of each head.
+        d_out: ``num_heads * head_dim``.
+        W_query: Query projection ``d_in -> d_out``.
+        W_key: Key projection ``d_in -> num_kv_groups * head_dim``.
+        W_value: Value projection ``d_in -> num_kv_groups * head_dim``.
+        out_proj: Output projection ``d_out -> d_in``.
+        q_norm: ``RMSNorm`` over each query head, or ``None``.
+        k_norm: ``RMSNorm`` over each key head, or ``None``.
+        scaling: Factor the queries are multiplied by before the dot product.
+    """
+
     def __init__(
-        self, d_in, num_heads, num_kv_groups, head_dim=None, qk_norm=False,
-        query_pre_attn_scalar=None, dtype=None,
-    ):
+        self, d_in: int, num_heads: int, num_kv_groups: int, head_dim: int | None = None, qk_norm: bool = False,
+        query_pre_attn_scalar: float | None = None, dtype: torch.dtype | None = None,
+    ) -> None:
+        """Builds the projections.
+
+        Args:
+            d_in: Model width (``emb_dim``).
+            num_heads: Number of query heads.
+            num_kv_groups: Number of key/value heads; must divide ``num_heads``.
+            head_dim: Size of each head; defaults to ``d_in // num_heads``.
+            qk_norm: Normalise queries and keys per head with RMSNorm (Gemma 3 does).
+            query_pre_attn_scalar: Queries are scaled by ``query_pre_attn_scalar ** -0.5``
+                (``head_dim ** -0.5`` when ``None``).
+            dtype: Weight dtype of the projections.
+
+        Raises:
+            AssertionError: If the head counts or sizes do not divide evenly.
+        """
         super().__init__()
         assert num_heads % num_kv_groups == 0, "num_heads must be divisible by num_kv_groups"
 
@@ -45,8 +78,18 @@ class GroupedQueryAttention(nn.Module):
         else:
             self.scaling = (head_dim) ** -0.5
 
+    def forward(self, x: torch.Tensor, mask: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        """Attends every position to the unmasked positions.
 
-    def forward(self, x, mask, cos, sin):
+        Args:
+            x: Hidden states of shape ``(B, T, d_in)``.
+            mask: Boolean ``(T, T)``; ``True`` marks the pairs that may *not* attend.
+            cos: RoPE cosine table ``(context_length, head_dim)``.
+            sin: RoPE sine table ``(context_length, head_dim)``.
+
+        Returns:
+            Tensor of shape ``(B, T, d_in)``.
+        """
         b, num_tokens, _ = x.shape
 
         # Apply projections
