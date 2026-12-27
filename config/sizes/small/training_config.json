@@ -1,0 +1,24 @@
+{
+  "_notes": [
+    "Pre-training of the 'small' preset (config/sizes/small/model_config.json), the tutorial's default model.",
+    "5,000 micro-batches of 8 x 512 tokens = 20.5M tokens (about 4% of one pass over train.bin); one optimizer update every 4 micro-batches (1,250 updates of 16,384 tokens).",
+    "Warmup over the first 200 micro-batches (50 updates), then cosine decay from 1e-3 to 1e-4: 10x the full run's rates, which suits a model this size and a run this short.",
+    "eval_iters 250: an evaluation every 250 micro-batches over 250 batches per split (19 evaluations). As in every preset, evaluation costs about 2 x max_iters forward passes in total.",
+    "Measured on an Apple M4 Max (mps, bf16 autocast, fp32 weights): about 20,500 tokens/s while training, so about 30 minutes with the evaluations.",
+    "device, dtype, ptdtype and logger as in config/training_config.json: CUDA, then the Apple GPU, then the CPU; W&B only when you are logged in.",
+    "Output: runs/tutorial/small/pretrain/ (02_pre_training.py --out_dir); tutorial/code/rebuild.py shows the command."
+  ],
+  "learning_rate": 1e-3,
+  "max_iters": 5000,
+  "warmup_steps": 200,
+  "min_lr": 1e-4,
+  "eval_iters": 250,
+  "batch_size": 8,
+  "block_size": 512,
+  "gradient_accumulation_steps": 4,
+  "device": "cuda",
+  "dtype": "bfloat16",
+  "ptdtype": "float32",
+  "logger": "auto",
+  "precision": "autocast"
+}

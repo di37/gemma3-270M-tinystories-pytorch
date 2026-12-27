@@ -1,0 +1,25 @@
+{
+  "_notes": [
+    "Size preset 'tiny': the full model's shape (config/model_config.json) shrunk so that every stage runs in seconds to minutes, even on a CPU. Used by the tutorial checker and CI, and by the short demos of the pre-training chapter.",
+    "2 layers (one sliding, one global), 64-wide embeddings, 4 query heads sharing 1 key/value head of 16 channels, feed-forward 128 wide: about 6.5M parameters, almost all in the 50,257-token embedding and output layers.",
+    "context_length 1024 and sliding_window 32: pre-training uses 128-token blocks, so the window does bite in every block."
+  ],
+  "vocab_size": 50257,
+  "context_length": 1024,
+  "emb_dim": 64,
+  "n_heads": 4,
+  "n_layers": 2,
+  "hidden_dim": 128,
+  "head_dim": 16,
+  "qk_norm": true,
+  "n_kv_groups": 1,
+  "rope_local_base": 10000.0,
+  "rope_base": 1000000.0,
+  "sliding_window": 32,
+  "layer_types": [
+    "sliding_attention",
+    "full_attention"
+  ],
+  "dtype": "bfloat16",
+  "query_pre_attn_scalar": 16
+}

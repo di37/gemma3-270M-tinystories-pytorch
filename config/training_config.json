@@ -10,5 +10,6 @@
   "device": "cuda",                      
   "dtype": "bfloat16",                       
   "ptdtype": "float32",
-  "logger": "auto"
+  "logger": "auto",
+  "precision": "autocast"
 }

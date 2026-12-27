@@ -1,0 +1,36 @@
+{
+  "_notes": [
+    "Size preset 'full' (config/sizes/full/): the real 270M model with the shipped settings of config/reward_config.json, only with the output paths under runs/tutorial/full/. Meant for a large GPU (hours to days).",
+    "Reward model (05_reward_model.py): SFT backbone + Linear(emb_dim, 1) on the last real token, Bradley-Terry loss.",
+    "train_skip 20,000: preference pairs come from records *after* the SFT slice of the train file, so the reward model is not scored on stories the SFT model memorised.",
+    "rejection_mix: how often each damaged version is used as the rejected story (other_story = ignores the prompt, truncated = no ending, shuffled = no coherent order). Weights are relative.",
+    "batch_size 8 pairs = 16 sequences per forward pass; max_len 384 as in SFT (pairs that do not fit are dropped).",
+    "learning_rate 1e-5: the whole backbone is trained; the fresh head learns at the same rate. One epoch is usually enough for these synthetic pairs; watch held-out accuracy per rejection type.",
+    "Logs and results go to runs/tutorial/full/reward_model/. Checkpoint paths are command-line flags (--init/--sft/--reward_model/--out); the tutorial passes paths under runs/tutorial/full/, so data/models/ is never touched. tutorial/code/rebuild.py shows every command."
+  ],
+  "train_file": "data/instruct/TinyStories-Instruct-train.txt",
+  "valid_file": "data/instruct/TinyStories-Instruct-valid.txt",
+  "train_skip": 20000,
+  "num_train_pairs": 20000,
+  "num_eval_pairs": 600,
+  "rejection_mix": {
+    "other_story": 1.0,
+    "truncated": 1.0,
+    "shuffled": 1.0
+  },
+  "max_len": 384,
+  "batch_size": 8,
+  "epochs": 1,
+  "learning_rate": 1e-05,
+  "min_lr": 1e-06,
+  "warmup_steps": 50,
+  "weight_decay": 0.01,
+  "grad_clip": 1.0,
+  "eval_interval": 500,
+  "seed": 1234,
+  "logger": "auto",
+  "log_path": "runs/tutorial/full/reward_model/reward_log.jsonl",
+  "loss": "bradley_terry",
+  "margin": 1.0,
+  "precision": "autocast"
+}

@@ -18,7 +18,8 @@ from torch.optim.lr_scheduler import LRScheduler
 
 from core.io import atomic_torch_save
 
-TRAINING_STATE_PATH = "data/models/training_state.pt"
+TRAINING_STATE_FILE = "training_state.pt"
+TRAINING_STATE_PATH = f"data/models/{TRAINING_STATE_FILE}"
 
 
 @dataclass(frozen=True)

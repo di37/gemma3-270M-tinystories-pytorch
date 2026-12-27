@@ -13,7 +13,7 @@ from alignment.data.instruct import EOS_ID, data_file, encode_prompt, format_pro
 from alignment.evaluation.metrics import COLUMNS, summarize
 from alignment.models.checkpoints import frozen, load_lm, load_reward_model
 from alignment.rl.rollout import pack, reward_scores
-from alignment.rl.sampling import generate
+from alignment.rl.sampling import generate, kv_cache_enabled
 from core.runtime import Runtime
 
 CANDIDATES = ("sft", "ppo", "grpo")
@@ -86,7 +86,7 @@ class Evaluator:
         for start in range(0, len(self.prompts), batch_size):
             chunk = self.prompts[start:start + batch_size]
             out = generate(model, chunk, self.cfg["max_new_tokens"], self.cfg["temperature"], self.cfg["top_k"],
-                           ctx=ctx)
+                           ctx=ctx, use_cache=kv_cache_enabled(self.cfg), top_p=self.cfg.get("top_p"))
             batch = {k: v.to(self.runtime.device) for k, v in pack(chunk, out).items()}
             responses += out
             scores += reward_scores(self.reward_model, batch, ctx).tolist()

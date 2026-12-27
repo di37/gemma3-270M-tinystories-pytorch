@@ -12,6 +12,7 @@ A stage subclass loads its models and data in ``__init__`` and implements ``tota
 from __future__ import annotations
 
 import argparse
+import functools
 import itertools
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
@@ -20,6 +21,7 @@ from typing import Any, ClassVar
 import torch
 
 from alignment.cli import capped, load_stage
+from core.precision import clip_grad_norm_
 from core.run_logger import RunLogger
 from core.runtime import Runtime, seed_everything
 from training.lr_schedule import build_lr_scheduler
@@ -38,8 +40,9 @@ class BaseTrainer(ABC):
         saves_periodically: Call ``save_checkpoint`` every ``cfg["save_every"]`` steps (class constant).
         args: Parsed command-line arguments.
         cfg: Stage config (``config/<stage>_config.json`` without ``_notes``).
-        runtime: Device and precision.
-        optimizer: Created by ``setup_optimization``.
+        runtime: Device and precision (``cfg["precision"]``, read by ``alignment.cli.load_stage``).
+        optimizer: Created by ``setup_optimization``; a ``MasterWeightOptimizer`` (fp32 master copy of
+            the bf16 weights) with ``"precision": "bf16_master"``.
         scheduler: Learning-rate scheduler, if the stage uses one.
         total: Number of steps of the run, known once ``train`` starts.
     """
@@ -172,8 +175,8 @@ class BaseTrainer(ABC):
     # ---------- helpers ----------
 
     def adamw(self, params: Iterable | list[dict], lr: float | None = None,
-              weight_decay: float = 0.0) -> torch.optim.AdamW:
-        """AdamW with the betas every stage uses (0.9, 0.95).
+              weight_decay: float = 0.0) -> torch.optim.Optimizer:
+        """AdamW with the betas every stage uses (0.9, 0.95), for the run's precision.
 
         Args:
             params: Parameters or parameter groups.
@@ -181,10 +184,22 @@ class BaseTrainer(ABC):
             weight_decay: Decoupled weight decay.
 
         Returns:
-            The optimizer.
+            ``torch.optim.AdamW``, or a ``MasterWeightOptimizer`` around it with ``"bf16_master"``.
         """
         lr = self.cfg["learning_rate"] if lr is None else lr
-        return torch.optim.AdamW(params, lr=lr, betas=ADAMW_BETAS, weight_decay=weight_decay)
+        adamw = functools.partial(torch.optim.AdamW, lr=lr, betas=ADAMW_BETAS, weight_decay=weight_decay)
+        return self.runtime.build_optimizer(params, adamw)
+
+    def clip_gradients(self, params: Iterable[torch.Tensor]) -> float:
+        """Clips the gradients to ``cfg["grad_clip"]`` (on the fp32 master gradients with ``"bf16_master"``).
+
+        Args:
+            params: The parameters being optimised by ``self.optimizer``.
+
+        Returns:
+            The total gradient norm before clipping.
+        """
+        return float(clip_grad_norm_(self.optimizer, params, self.cfg["grad_clip"]))
 
     def adamw_with_schedule(self, params: Iterable, total_steps: int) -> None:
         """Sets ``self.optimizer`` and a warmup + cosine ``self.scheduler`` (SFT, reward model).

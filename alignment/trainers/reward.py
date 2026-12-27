@@ -1,4 +1,4 @@
-"""``RewardModelTrainer``: Bradley-Terry training of the reward model on built preference pairs."""
+"""``RewardModelTrainer``: Bradley-Terry (or margin ranking) training of the reward model on preference pairs."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from alignment.data.instruct import data_file, get_tokenizer, load_records
 from alignment.data.preferences import build_pairs, collate_pairs, encode_pair
 from alignment.data.sft import iterate_batches
 from alignment.models.checkpoints import load_lm, save_reward_model
-from alignment.models.reward_model import RewardModel, bradley_terry_loss
+from alignment.models.reward_model import DEFAULT_MARGIN, RewardModel, check_loss_settings, pairwise_loss
 from alignment.trainers.base import BaseTrainer
 from core.run_logger import RunLogger
 from core.runtime import Runtime
@@ -49,6 +49,8 @@ class RewardModelTrainer(BaseTrainer):
         eval_pairs: Held-out pairs.
         accuracy_before: Held-out accuracy with the untrained head.
         accuracy: Held-out accuracy at the last evaluation.
+        loss_name: ``"bradley_terry"`` (default) or ``"margin"`` (config key ``"loss"``).
+        margin: Margin of the ranking loss (config key ``"margin"``, default 1.0).
     """
 
     project = "gemma3-reward-model"
@@ -64,7 +66,10 @@ class RewardModelTrainer(BaseTrainer):
             runtime: Device and precision.
         """
         super().__init__(args, cfg, runtime)
-        backbone, self.model_config, _ = load_lm(args.sft, args.model_config, what="SFT model")
+        self.loss_name, self.margin = cfg.get("loss", "bradley_terry"), cfg.get("margin", DEFAULT_MARGIN)
+        check_loss_settings(self.loss_name, self.margin)
+        backbone, self.model_config, _ = load_lm(args.sft, args.model_config, what="SFT model",
+                                                 dtype=runtime.param_dtype)
         self.model = RewardModel(backbone).to(runtime.device)
         max_len = min(cfg["max_len"], self.model_config["context_length"])
         enc = get_tokenizer()
@@ -168,10 +173,10 @@ class RewardModelTrainer(BaseTrainer):
             accuracy, mean score margin, tokens/s).
         """
         chosen, rejected = self.score_pairs(batch)
-        loss = bradley_terry_loss(chosen, rejected)
+        loss = pairwise_loss(chosen, rejected, self.loss_name, self.margin)
         self.optimizer.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg["grad_clip"])
+        self.clip_gradients(self.model.parameters())
         self.optimizer.step()
         self.scheduler.step()
         self._tokens += sum(len(c) + len(r) for c, r, _ in batch)

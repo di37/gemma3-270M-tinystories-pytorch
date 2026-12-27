@@ -1,0 +1,29 @@
+{
+  "_notes": [
+    "Size preset 'small' (config/sizes/small/), the tutorial's default: the 6-layer, 256-wide model. The whole chain runs on a laptop GPU in about an hour and a half (measured on an Apple M4 Max).",
+    "The shipped data and schedule (20,000 records, max_len 384, batch 16, one epoch = 1,156 steps).",
+    "Every learning rate is 10x the shipped one (as in this preset's training_config.json), so a short run on a small model shows visible change.",
+    "Logs and results go to runs/tutorial/small/sft/. Checkpoint paths are command-line flags (--init/--sft/--reward_model/--out); the tutorial passes paths under runs/tutorial/small/, so data/models/ is never touched. tutorial/code/rebuild.py shows every command.",
+    "logger 'local': the tutorial's runs never go to W&B, so the log is always where the chapter says."
+  ],
+  "train_file": "data/instruct/TinyStories-Instruct-train.txt",
+  "valid_file": "data/instruct/TinyStories-Instruct-valid.txt",
+  "num_train_examples": 20000,
+  "num_eval_examples": 500,
+  "max_len": 384,
+  "batch_size": 16,
+  "epochs": 1,
+  "learning_rate": 0.0003,
+  "min_lr": 3e-05,
+  "warmup_steps": 50,
+  "weight_decay": 0.01,
+  "grad_clip": 1.0,
+  "eval_interval": 250,
+  "seed": 1234,
+  "logger": "local",
+  "log_path": "runs/tutorial/small/sft/sft_log.jsonl",
+  "curriculum": null,
+  "eval_generate_n": 0,
+  "eval_max_new_tokens": 128,
+  "precision": "autocast"
+}

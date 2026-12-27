@@ -14,6 +14,7 @@ import os
 import random
 import re
 import runpy
+import sys
 from pathlib import Path
 
 TIMING_KEYS = {"gen_seconds", "gen_tokens_per_s", "step_seconds"}
@@ -353,6 +354,7 @@ def probe_pretrain(work):
     run = work / os.environ["GM_RUN"]
     os.chdir(run)
     crashed = False
+    sys.argv = [str(work / "02_pre_training.py")]     # the script parses its own (optional) flags
     try:
         runpy.run_path(str(work / "02_pre_training.py"), run_name="__main__")
     except RuntimeError as err:

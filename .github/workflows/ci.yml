@@ -1,0 +1,54 @@
+# Lint and test on every push and pull request: CPU-only PyTorch, Python 3.12, uv.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TIKTOKEN_CACHE_DIR: ${{ github.workspace }}/.cache/tiktoken   # GPT-2 BPE files, fetched once
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: requirements*.txt
+
+      - name: Cache the tiktoken GPT-2 files
+        uses: actions/cache@v4
+        with:
+          path: .cache/tiktoken
+          key: tiktoken-gpt2
+
+      - name: Install CPU-only PyTorch
+        # The default PyPI wheel bundles CUDA (several GB); the CPU index keeps the job small.
+        run: |
+          uv venv --python 3.12
+          uv pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Install the requirements
+        run: uv pip install -r requirements-dev.txt
+
+      - name: Lint
+        run: .venv/bin/ruff check .
+
+      - name: Tests
+        run: .venv/bin/python -m pytest -q
+
+      # Enable once tutorial/check_tutorial.py is merged:
+      # - name: Tutorial check (tiny model, fresh run of every chapter)
+      #   run: .venv/bin/python tutorial/check_tutorial.py --fresh --size tiny

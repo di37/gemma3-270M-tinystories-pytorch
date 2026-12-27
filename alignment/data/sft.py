@@ -22,6 +22,7 @@ import torch.nn.functional as F
 from alignment.data.instruct import PAD_ID, encode_prompt, encode_response
 
 IGNORE_INDEX = -100
+CURRICULA = (None, "none", "length")   # "curriculum" values of the SFT config
 
 Example = tuple[list[int], list[int]]
 T = TypeVar("T")
@@ -45,6 +46,20 @@ def build_sft_example(prompt_ids: Sequence[int], response_ids: Sequence[int], ma
     input_ids = list(prompt_ids) + list(response_ids)
     labels = [IGNORE_INDEX] * len(prompt_ids) + list(response_ids)
     return input_ids, labels
+
+
+def split_example(example: Example) -> tuple[list[int], list[int]]:
+    """Recovers the prompt and the gold response from an SFT example (the inverse of ``build_sft_example``).
+
+    Args:
+        example: ``(input_ids, labels)`` without padding.
+
+    Returns:
+        ``(prompt_ids, response_ids)``; the response ends with end-of-text.
+    """
+    input_ids, labels = example
+    n_prompt = sum(1 for label in labels if label == IGNORE_INDEX)
+    return list(input_ids[:n_prompt]), list(input_ids[n_prompt:])
 
 
 def encode_examples(enc: tiktoken.Encoding, records: list[dict], max_len: int) -> tuple[list[Example], int]:
@@ -97,6 +112,49 @@ def iterate_batches(examples: Sequence[T], batch_size: int, seed: int, epochs: i
         rng.shuffle(order)
         for start in range(0, len(order) - batch_size + 1, batch_size):
             yield [examples[i] for i in order[start:start + batch_size]]
+
+
+def check_curriculum(curriculum: str | None) -> None:
+    """Validates an SFT ``"curriculum"`` setting.
+
+    Args:
+        curriculum: ``None`` / ``"none"`` (shuffled, the default) or ``"length"`` (shortest first).
+
+    Raises:
+        ValueError: For any other value.
+    """
+    if curriculum not in CURRICULA:
+        raise ValueError(f"unknown SFT curriculum {curriculum!r}; expected one of {CURRICULA}")
+
+
+def curriculum_batches(examples: Sequence[Example], batch_size: int, seed: int, epochs: int = 1,
+                       curriculum: str | None = None) -> Iterator[list[Example]]:
+    """Mini-batches in the order a curriculum asks for.
+
+    ``None`` / ``"none"`` is ``iterate_batches`` (a fresh shuffle every epoch). ``"length"`` sorts the
+    examples by sequence length, shortest first, and serves them in that order every epoch (ties keep
+    their file order; the last incomplete batch is dropped), so the model sees short, easy stories
+    before long ones. The input sequence is not modified.
+
+    Args:
+        examples: ``(input_ids, labels)`` pairs.
+        batch_size: Examples per batch.
+        seed: Seed of the shuffle (unused by ``"length"``).
+        epochs: Passes over the data.
+        curriculum: ``None``, ``"none"`` or ``"length"``.
+
+    Returns:
+        An iterator over lists of ``batch_size`` examples.
+
+    Raises:
+        ValueError: If ``curriculum`` is unknown.
+    """
+    check_curriculum(curriculum)
+    if curriculum in (None, "none"):
+        return iterate_batches(examples, batch_size, seed, epochs)
+    ordered = sorted(examples, key=lambda ex: len(ex[0]))
+    starts = range(0, len(ordered) - batch_size + 1, batch_size)
+    return (ordered[s:s + batch_size] for _ in range(epochs) for s in starts)
 
 
 def sft_loss(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:

@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from core.config import MODEL_CONFIG_PATH, load_json_config
+from core.precision import precision_from_config
 from core.runtime import DEVICE_CHOICES, Runtime
 
 MODELS_DIR = "data/models"
@@ -124,10 +125,14 @@ def load_stage(args: argparse.Namespace) -> tuple[dict, Runtime]:
         args: Parsed arguments with ``config`` and ``device``.
 
     Returns:
-        ``(config without its _notes, runtime)``.
+        ``(config without its _notes, runtime)``; the runtime follows the config's ``"precision"``
+        (``"autocast"`` when the key is absent, e.g. in the evaluation config).
+
+    Raises:
+        ValueError: If the config's ``"precision"`` is invalid.
     """
     cfg = load_json_config(args.config)
-    runtime = Runtime.resolve(args.device)
+    runtime = Runtime.resolve(args.device, precision=precision_from_config(cfg))
     print(runtime.describe(), flush=True)
     return cfg, runtime
 

@@ -9,7 +9,9 @@ accumulated gradient is lost).
 
 from __future__ import annotations
 
+import functools
 import math
+import os
 from pathlib import Path
 
 import torch
@@ -17,15 +19,19 @@ from tqdm.auto import tqdm
 
 from architecture.gemma3 import Gemma3Model
 from core.config import TrainingConfig
+from core.precision import clip_grad_norm_
 from core.run_logger import RunLogger
 from core.runtime import Runtime
-from training.batching import MemmapBatcher
-from training.checkpoint import TrainingCheckpoint, TrainingState
+from training.batching import PROCESSED_DIR, MemmapBatcher
+from training.checkpoint import TRAINING_STATE_FILE, TrainingCheckpoint, TrainingState
 from training.loss import LossEstimator
 from training.lr_schedule import build_lr_scheduler
 
-BEST_MODEL_PATH = "data/models/best_model_params.pt"
-TRAIN_LOG_PATH = "data/models/train_log.jsonl"   # local log when W&B is not configured
+MODELS_DIR = "data/models"                       # default --out_dir of 02_pre_training.py
+BEST_MODEL_FILE = "best_model_params.pt"
+TRAIN_LOG_FILE = "train_log.jsonl"               # local log when W&B is not configured
+BEST_MODEL_PATH = f"{MODELS_DIR}/{BEST_MODEL_FILE}"
+TRAIN_LOG_PATH = f"{MODELS_DIR}/{TRAIN_LOG_FILE}"
 WANDB_PROJECT = "pretraining-gemma3_270b"
 MODEL_INIT_SEED = 123      # weights
 DATA_SEED = 42             # batches, set after the model is built
@@ -45,7 +51,8 @@ class PreTrainer:
         runtime: Device and precision.
         batcher: Source of training and validation windows.
         estimator: Periodic train / validation loss.
-        optimizer: AdamW over all parameters.
+        optimizer: AdamW over all parameters (wrapped in a ``MasterWeightOptimizer`` with
+            ``"precision": "bf16_master"``).
         scheduler: Warmup + cosine schedule, stepped once per optimizer update.
         total_updates: Number of optimizer updates in the whole run.
         scaler: GradScaler, enabled only for float16 autocast.
@@ -80,8 +87,10 @@ class PreTrainer:
                                                 runtime.device_type)
         self.estimator = LossEstimator(self.batcher, config.eval_iters, runtime)
         ##PUT IN WEIGHT DECAY, CHANGED BETA2 to 0.95
-        self.optimizer = torch.optim.AdamW(model.parameters(), lr=config.learning_rate, betas=ADAMW_BETAS,
-                                           weight_decay=WEIGHT_DECAY, eps=ADAMW_EPS)
+        adamw = functools.partial(torch.optim.AdamW, lr=config.learning_rate, betas=ADAMW_BETAS,
+                                  weight_decay=WEIGHT_DECAY, eps=ADAMW_EPS)
+        # ADDED: "precision": "bf16_master" keeps fp32 master weights inside the optimizer (core/precision.py)
+        self.optimizer = runtime.build_optimizer(model.parameters(), adamw)
         # FIX: linear warmup then cosine decay to min_lr, stepped once per optimizer update (training/lr_schedule.py)
         self.scheduler, self.total_updates = build_lr_scheduler(
             self.optimizer, config.learning_rate, config.min_lr, config.warmup_steps, config.max_iters,
@@ -102,8 +111,8 @@ class PreTrainer:
     def from_config(cls, config: TrainingConfig, model_config: dict, runtime: Runtime, **kwargs) -> PreTrainer:
         """Builds a fresh model with the run's seeds, then the trainer.
 
-        The weights are created in ``runtime.param_dtype`` (float32 master weights; autocast runs the
-        matmuls in bfloat16). The model config passed in is not modified.
+        The weights are created in ``runtime.param_dtype``: float32 by default (autocast runs the matmuls
+        in bfloat16), bfloat16 in the bf16 precision modes. The model config passed in is not modified.
 
         Args:
             config: Training hyper-parameters.
@@ -115,15 +124,41 @@ class PreTrainer:
             The trainer.
         """
         torch.manual_seed(MODEL_INIT_SEED)
-        model = Gemma3Model({**model_config, "dtype": runtime.param_dtype})  # FIX: float32 master weights
+        model = Gemma3Model({**model_config, "dtype": runtime.param_dtype})  # FIX: float32 weights by default
         # For reproducibility
         torch.set_default_device(runtime.device)
         torch.manual_seed(DATA_SEED)
         return cls(model, config, runtime, **kwargs)
 
+    @classmethod
+    def from_dirs(cls, config: TrainingConfig, model_config: dict, runtime: Runtime,
+                  out_dir: str | os.PathLike = MODELS_DIR, data_dir: str | os.PathLike = PROCESSED_DIR) -> PreTrainer:
+        """Builds the trainer with every file of the run rooted at two directories.
+
+        ``02_pre_training.py`` uses this for ``--out_dir`` and ``--data_dir``. With the defaults the
+        files are exactly the ones the constructor defaults to.
+
+        Args:
+            config: Training hyper-parameters.
+            model_config: Model shape.
+            runtime: Device and precision.
+            out_dir: Where ``best_model_params.pt``, ``training_state.pt`` and ``train_log.jsonl`` go.
+            data_dir: Where ``train.bin`` and ``validation.bin`` are read from.
+
+        Returns:
+            The trainer (built by ``from_config``, so with the same seeds).
+        """
+        out = Path(out_dir)
+        batcher = MemmapBatcher(config.block_size, config.batch_size, runtime.device, runtime.device_type,
+                                data_dir=str(data_dir))
+        return cls.from_config(config, model_config, runtime, checkpoint=TrainingCheckpoint(out / TRAINING_STATE_FILE),
+                               best_model_path=str(out / BEST_MODEL_FILE), batcher=batcher,
+                               log_path=str(out / TRAIN_LOG_FILE))
+
     def train(self) -> None:
         """Runs (or resumes) the loop until ``max_iters`` micro-batches, logging as it goes."""
         max_iters = self.config.max_iters
+        self.best_model_path.parent.mkdir(parents=True, exist_ok=True)   # e.g. a fresh --out_dir
         # FIX: W&B is optional; without a W&B login the run logs to data/models/train_log.jsonl
         with RunLogger(backend=self.config.logger, project=WANDB_PROJECT,
                        config=self.config.logged_hyperparameters(), log_path=self.log_path,
@@ -189,9 +224,14 @@ class PreTrainer:
         return (epoch + 1) % self.config.gradient_accumulation_steps == 0 or epoch + 1 == self.config.max_iters
 
     def _optimizer_update(self, epoch: int, run: RunLogger) -> None:
-        """Un-scales, clips and applies the gradients, advances the schedule, saves state if pending."""
+        """Un-scales, clips and applies the gradients, advances the schedule, saves state if pending.
+
+        The same calls in every precision mode; with ``"bf16_master"`` the clip and the step act on the
+        optimizer's fp32 master copy (the GradScaler is only enabled for float16 autocast, which the bf16
+        modes never use).
+        """
         self.scaler.unscale_(self.optimizer)  # FIX: clip the real gradients, not fp16-scaled ones (no-op for bf16)
-        grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=GRAD_CLIP)
+        grad_norm = clip_grad_norm_(self.optimizer, self.model.parameters(), GRAD_CLIP)
         run.log({"grad_norm": grad_norm}, step=epoch)
         self.scaler.step(self.optimizer)
         self.scaler.update()

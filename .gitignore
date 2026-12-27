@@ -212,3 +212,14 @@ data/models/*.pt
 data/models/*.jsonl
 data/instruct/
 data/models/*.json
+
+# Tutorial runs (tiny model, stage smoke runs, tutorial checker logs)
+runs/
+
+# Generated files of the tutorial book (fonts, chapters, PNG pages)
+book/build/
+
+# Claude Code worktrees and local state
+.claude/
+data/models/tensorboard/
+data/models/attention/

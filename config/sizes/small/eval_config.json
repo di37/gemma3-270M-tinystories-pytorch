@@ -1,0 +1,18 @@
+{
+  "_notes": [
+    "Size preset 'small' (config/sizes/small/), the tutorial's default: the 6-layer, 256-wide model. The whole chain runs on a laptop GPU in about an hour and a half (measured on an Apple M4 Max).",
+    "100 held-out prompts (half the shipped 200), 256 new tokens, the shipped seed and sampling settings.",
+    "Results go to runs/tutorial/small/eval/eval_results.json; tutorial/code/rebuild.py shows the command."
+  ],
+  "valid_file": "data/instruct/TinyStories-Instruct-valid.txt",
+  "num_prompts": 100,
+  "batch_size": 8,
+  "max_new_tokens": 256,
+  "temperature": 0.8,
+  "top_k": 50,
+  "num_samples_to_print": 3,
+  "seed": 2024,
+  "out": "runs/tutorial/small/eval/eval_results.json",
+  "top_p": null,
+  "use_kv_cache": false
+}

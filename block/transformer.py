@@ -5,6 +5,7 @@ import torch.nn as nn
 
 from block.attention import GroupedQueryAttention
 from block.feedforward import FeedForward
+from block.kv_cache import CachedStep, KVCache
 from block.rms_norm import RMSNorm
 
 
@@ -89,6 +90,10 @@ class TransformerBlock(nn.Module):
             sin = sin_global
 
         x_attn = self.att(x, attn_mask, cos, sin)
+        return self._finish(shortcut, x_attn)
+
+    def _finish(self, shortcut: torch.Tensor, x_attn: torch.Tensor) -> torch.Tensor:
+        """Post-attention norm and residual, then the MLP with its two norms and residual."""
         x_attn = self.post_attention_layernorm(x_attn)
         x = shortcut + x_attn
 
@@ -99,3 +104,17 @@ class TransformerBlock(nn.Module):
         x_ffn = self.post_feedforward_layernorm(x_ffn)
         x = shortcut + x_ffn
         return x
+
+    def forward_cached(self, x: torch.Tensor, cache: KVCache, step: CachedStep) -> tuple[torch.Tensor, KVCache]:
+        """Runs the block on new tokens, attending through this layer's KV cache.
+
+        Args:
+            x: Hidden states of the new tokens ``(B, T, emb_dim)``.
+            cache: This layer's ``KVCache`` (a ``RollingKVCache`` for sliding layers).
+            step: Slots, mask and RoPE rows for this block's attention type.
+
+        Returns:
+            ``(hidden states (B, T, emb_dim), the updated cache)``.
+        """
+        x_attn, cache = self.att.forward_cached(self.input_layernorm(x), cache, step)
+        return self._finish(x, x_attn), cache

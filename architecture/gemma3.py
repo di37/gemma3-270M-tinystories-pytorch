@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from block.kv_cache import CachedStep, ModelCache, new_model_cache, rope_rows
 from block.rms_norm import RMSNorm
 from block.rope import compute_rope_params
 from block.transformer import TransformerBlock
@@ -22,6 +25,10 @@ class Gemma3Model(nn.Module):
 
     ``forward`` is ``logits(hidden_states(x))`` plus an optional cross-entropy loss; the reward model
     and the PPO value head read ``hidden_states`` directly.
+
+    Inference can also decode incrementally: ``new_cache`` builds a per-layer KV cache and
+    ``forward_step(ids, cache)`` runs only the new tokens (``generate(..., use_cache=True)`` and the
+    alignment sampler use it). Training and the default ``generate`` never touch the cache.
 
     Attributes:
         tok_emb: Token embedding ``(vocab_size, emb_dim)``.
@@ -119,6 +126,10 @@ class Gemma3Model(nn.Module):
         mask_local = mask_global | far_past
         return mask_global, mask_local
 
+    def _embed(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Token embeddings scaled by ``sqrt(emb_dim)``, as Gemma does."""
+        return self.tok_emb(input_ids) * (self.cfg["emb_dim"] ** 0.5)
+
     def hidden_states(self, input_ids: torch.Tensor) -> torch.Tensor:
         """Runs the trunk: embeddings, every block, then the final RMSNorm.
 
@@ -129,7 +140,7 @@ class Gemma3Model(nn.Module):
             Hidden states of shape ``(B, T, emb_dim)``, the input of the output head.
         """
         _, seq_len = input_ids.shape
-        x = self.tok_emb(input_ids) * (self.cfg["emb_dim"] ** 0.5)
+        x = self._embed(input_ids)
         mask_global, mask_local = self._create_masks(seq_len, x.device)
 
         for block in self.blocks:
@@ -174,13 +185,93 @@ class Gemma3Model(nn.Module):
             loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1))
         return logits, loss
 
+    def new_cache(self, batch_size: int, offsets: torch.Tensor | None = None,
+                  num_sink_tokens: int = 0) -> ModelCache:
+        """An empty KV cache for ``forward_step`` (see ``block/kv_cache.py``).
+
+        Args:
+            batch_size: Rows ``B``.
+            offsets: ``(B,)`` left padding per row; ``None`` = unpadded.
+            num_sink_tokens: Attention sinks; ``> 0`` = streaming mode.
+
+        Returns:
+            One empty cache per layer, on the model's device.
+        """
+        return new_model_cache(self.cfg, batch_size, self.cos_local.device, offsets, num_sink_tokens)
+
+    def _cached_steps(self, cache: ModelCache, num_tokens: int) -> dict[str, CachedStep]:
+        """Slots, mask and RoPE rows of the next ``num_tokens`` tokens, once per attention type."""
+        slots = torch.arange(cache.next_slot, cache.next_slot + num_tokens, device=self.cos_local.device)
+        positions = slots[None, :] - cache.offsets[:, None]
+        steps = {}
+        for layer_cache, attn_type in zip(cache.layers, self.cfg["layer_types"], strict=True):
+            if attn_type in steps:
+                continue
+            kind, base = (("local", self.cfg["rope_local_base"]) if attn_type == "sliding_attention"
+                          else ("global", self.cfg["rope_base"]))
+            cos, sin = rope_rows(getattr(self, f"cos_{kind}"), getattr(self, f"sin_{kind}"), positions,
+                                 cache.next_slot + num_tokens - 1, base)
+            mask = layer_cache.mask(slots, layer_cache.working_slots(slots), cache.offsets)
+            steps[attn_type] = CachedStep(slots=slots, mask=mask, cos=cos, sin=sin)
+        return steps
+
+    def forward_step(self, input_ids: torch.Tensor, cache: ModelCache,
+                     last_only: bool = False) -> tuple[torch.Tensor, ModelCache]:
+        """Runs new tokens through the model, attending to the cached ones; training never calls this.
+
+        Feeding a sequence in any chunking gives the same logits as ``forward`` (up to float rounding),
+        as long as ``num_sink_tokens == 0``.
+
+        Args:
+            input_ids: ``(B, T)`` ids of the tokens that follow the cached ones (left padding included
+                in the first chunk when the cache has ``offsets``).
+            cache: The cache from ``new_cache`` or the previous ``forward_step``; it is not modified.
+            last_only: Return only the logits of the last token, ``(B, 1, vocab_size)``.
+
+        Returns:
+            ``(logits (B, T, vocab_size), the cache with these tokens appended)``.
+
+        Raises:
+            ValueError: If, without attention sinks, the slots would pass ``context_length``.
+        """
+        num_tokens = input_ids.size(1)
+        if not cache.num_sink_tokens and cache.next_slot + num_tokens > self.cfg["context_length"]:
+            raise ValueError(f"{cache.next_slot} cached + {num_tokens} new tokens exceed context_length "
+                             f"{self.cfg['context_length']} (use num_sink_tokens to stream past it)")
+        steps = self._cached_steps(cache, num_tokens)
+        x = self._embed(input_ids)
+        layers = []
+        for block, layer_cache in zip(self.blocks, cache.layers, strict=True):
+            x, layer_cache = block.forward_cached(x, layer_cache, steps[block.attn_type])
+            layers.append(layer_cache)
+        hidden = self.final_norm(x[:, -1:] if last_only else x)
+        return self.logits(hidden), replace(cache, layers=tuple(layers), next_slot=cache.next_slot + num_tokens)
+
+    def _cached_next_logits(self, idx: torch.Tensor, cache: ModelCache | None,
+                            num_sink_tokens: int) -> tuple[torch.Tensor, ModelCache]:
+        """Last-position logits of ``idx`` for cached ``generate``, feeding only what the cache lacks."""
+        ctx_len = self.cfg["context_length"]
+        if not num_sink_tokens and idx.size(1) > ctx_len:
+            # Like the uncached loop: re-read the last ctx_len tokens from position 0 (nothing to reuse).
+            return self.forward_step(idx[:, -ctx_len:], self.new_cache(idx.size(0)), last_only=True)
+        if cache is None:
+            return self.forward_step(idx, self.new_cache(idx.size(0), num_sink_tokens=num_sink_tokens),
+                                     last_only=True)
+        return self.forward_step(idx[:, -1:], cache, last_only=True)
+
     @torch.no_grad()
     def generate(self, idx: torch.Tensor, max_new_tokens: int, temperature: float = 1.0,
-                 top_k: int | None = None, eos_id: int | None = None) -> torch.Tensor:
+                 top_k: int | None = None, eos_id: int | None = None, use_cache: bool = False,
+                 num_sink_tokens: int = 0, top_p: float | None = None) -> torch.Tensor:
         """Extends each sequence by sampling one token at a time.
 
-        There is no KV cache: every step re-runs the (last ``context_length`` tokens of the)
-        sequence. Sampling happens in the logits' own dtype, as in the original notebook code.
+        Without a cache (the default) every step re-runs the (last ``context_length`` tokens of the)
+        sequence. With ``use_cache=True`` the prompt is run once and every step feeds only the newest
+        token; the tokens are the same as without the cache (up to float rounding of near-ties), also
+        past ``context_length``, where both re-read the last ``context_length`` tokens each step.
+        ``num_sink_tokens > 0`` streams instead: past the context the cache keeps the sinks plus the
+        most recent tokens (see ``block/kv_cache.py``), so tokens then differ from the uncached run.
+        Sampling happens in the logits' own dtype, as in the original notebook code.
 
         Args:
             idx: Prompt token ids of shape ``(B, T)``.
@@ -189,16 +280,29 @@ class Gemma3Model(nn.Module):
             top_k: If set, sample only among the ``top_k`` most likely tokens.
             eos_id: If set, stop early once every row has produced this id (rows that finish
                 first keep sampling until then; the batched alignment sampler pads instead).
+            use_cache: Decode with a KV cache.
+            num_sink_tokens: Attention sinks for streaming (needs ``use_cache``).
+            top_p: If set, nucleus sampling: keep the smallest set of tokens whose probability
+                reaches ``top_p`` (after ``top_k``); ``None`` leaves sampling unchanged.
 
         Returns:
             Token ids of shape ``(B, T + n)`` with ``n <= max_new_tokens``.
+
+        Raises:
+            ValueError: If ``num_sink_tokens`` is set without ``use_cache``.
         """
+        if num_sink_tokens and not use_cache:
+            raise ValueError("num_sink_tokens needs use_cache=True")
         ctx_len = self.cfg["context_length"]
         finished = torch.zeros(idx.size(0), dtype=torch.bool, device=idx.device)
+        cache = None
         for _ in range(max_new_tokens):
-            idx_cond = idx if idx.size(1) <= ctx_len else idx[:, -ctx_len:]
-            logits, _ = self(idx_cond)  # targets=None by default
-            idx_next = sample_next(logits[:, -1, :], temperature, top_k).unsqueeze(1)
+            if use_cache:
+                logits, cache = self._cached_next_logits(idx, cache, num_sink_tokens)
+            else:
+                idx_cond = idx if idx.size(1) <= ctx_len else idx[:, -ctx_len:]
+                logits, _ = self(idx_cond)  # targets=None by default
+            idx_next = sample_next(logits[:, -1, :], temperature, top_k, top_p=top_p).unsqueeze(1)
             idx = torch.cat((idx, idx_next), dim=1)
             if eos_id is not None:
                 finished = finished | (idx_next.squeeze(1) == eos_id)

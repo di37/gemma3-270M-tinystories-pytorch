@@ -9,6 +9,7 @@ import torch
 
 from alignment.models.checkpoints import save_lm
 from alignment.models.policy import PolicyWithValue
+from alignment.rl.entropy import entropy_coef
 from alignment.rl.masked import masked_mean
 from alignment.rl.ppo import ppo_update, prepare_advantages
 from alignment.rl.rollout import (
@@ -32,6 +33,7 @@ class PPOTrainer(BaseTrainer):
         models: Policy LM, frozen reference and frozen reward model.
         policy: The policy LM with its value head.
         prompts: The prompt pool, cycled in order.
+        entropy_coef: Weight of the optional entropy bonus (config key ``"entropy_coef"``, default 0).
     """
 
     project = "gemma3-ppo"
@@ -46,7 +48,8 @@ class PPOTrainer(BaseTrainer):
             runtime: Device and precision.
         """
         super().__init__(args, cfg, runtime)
-        self.models = RLModels.load(args, runtime.device)
+        self.entropy_coef = entropy_coef(cfg)   # validated before the models load
+        self.models = RLModels.load(args, runtime.device, runtime.param_dtype)
         self.policy = PolicyWithValue(self.models.policy).to(runtime.device)
         self.prompts = load_prompts(args, cfg, self.models.model_config["context_length"])
 
@@ -119,6 +122,8 @@ class PPOTrainer(BaseTrainer):
                     f"| value_loss {m['value_loss']:.4f} | clipfrac {m['clipfrac']:.3f} | len {m['response_len']:.0f} "
                     f"| eos {m['eos_rate']:.2f} | gen {m['gen_tokens_per_s']:.0f} tokens/s "
                     f"| {m['step_seconds']:.1f}s/step")
+        if "entropy" in m:
+            progress += f" | entropy {m['entropy']:.3f}"
         return m, progress
 
     def save_checkpoint(self, step: int) -> None:

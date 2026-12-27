@@ -150,4 +150,4 @@ def test_sample_next_greedy_and_top_k():
 def test_logger_rejects_unknown_backend():
     from core.run_logger import choose_backend
     with pytest.raises(ValueError, match="logger"):
-        choose_backend("tensorboard")
+        choose_backend("mlflow")

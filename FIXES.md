@@ -10,6 +10,8 @@ Everything the original pre-training code does is unchanged except the fixes bel
 
 **Test.** `test_fp32_master_weights_let_embeddings_learn` checks that a few AdamW steps at lr 1e-4 move every embedding row that was used.
 
+**Option: the CS336 scheme.** The fix above is the default (`"precision": "autocast"`). The mixed-precision recipe taught in Stanford CS336, *Language Modeling from Scratch* (which cites Micikevicius et al. 2017, *Mixed Precision Training*), solves the same problem differently, and it is available as `"precision": "bf16_master"` in `training_config.json` or any stage config: weights, activations and gradients in bfloat16, and a float32 master copy of every weight plus float32 AdamW states inside the optimizer (`core/master_weights.py: MasterWeightOptimizer`). Each update copies the bf16 gradients to fp32, clips them there, steps on the fp32 masters and rounds the result back into the bf16 weights, so small updates accumulate instead of rounding away. `"bf16_pure"` reproduces the original bug (bf16 weights, no master copy) for comparison only. See `core/precision.py` and `config/README.md`; `tests/test_master_weights.py` shows the master copy is what keeps a weight of 1.0 moving.
+
 ## 2. Learning-rate schedule
 
 **Problems.**
@@ -40,7 +42,7 @@ Everything the original pre-training code does is unchanged except the fixes bel
 
 **Problem.** `wandb.login()` needs an account and stops at an interactive prompt without one, which also hangs background runs.
 
-**Fix.** `core/run_logger.py: RunLogger` uses W&B when it is installed and you are logged in (`WANDB_API_KEY` or `~/.netrc`), and otherwise writes one JSON object per line to `data/models/train_log.jsonl`. The values logged are the same as before. Force a backend with `"logger": "wandb"` or `"local"` in `config/training_config.json`.
+**Fix.** `core/run_logger.py: RunLogger` uses W&B when it is installed and you are logged in (`WANDB_API_KEY` or `~/.netrc`), and always writes one JSON object per line to a local file (`data/models/train_log.jsonl` by default), with or without W&B. The values logged are the same as before. Force a backend with `"logger": "wandb"` or `"local"` in `config/training_config.json`.
 
 **Tests.** `test_local_logger_writes_jsonl`, `test_auto_backend_*`.
 

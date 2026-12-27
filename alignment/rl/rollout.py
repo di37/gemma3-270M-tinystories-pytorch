@@ -19,7 +19,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from alignment.data.instruct import EOS_ID, PAD_ID
-from alignment.rl.sampling import generate
+from alignment.rl.sampling import generate, kv_cache_enabled
 
 T = TypeVar("T")
 SAMPLING_KEYS = ("max_new_tokens", "temperature", "top_k")
@@ -32,9 +32,12 @@ def sampling_settings(cfg: dict) -> dict:
         cfg: PPO / GRPO config.
 
     Returns:
-        ``{"max_new_tokens", "temperature", "top_k"}``.
+        ``{"max_new_tokens", "temperature", "top_k", "top_p", "use_kv_cache"}``. ``top_p`` and
+        ``use_kv_cache`` are optional config keys (absent = ``None`` / ``False``: no nucleus filter,
+        no cache).
     """
-    return {k: cfg[k] for k in SAMPLING_KEYS}
+    return {**{k: cfg[k] for k in SAMPLING_KEYS}, "top_p": cfg.get("top_p"),
+            "use_kv_cache": kv_cache_enabled(cfg)}
 
 
 def select_prompts(prompts: list[T], step: int, batch_size: int) -> list[T]:
@@ -132,7 +135,7 @@ def sample_batch(model: nn.Module, prompts: list[list[int]], sampling: dict, dev
     Args:
         model: The policy language model.
         prompts: Prompt token ids.
-        sampling: ``max_new_tokens``, ``temperature`` and (optional) ``top_k``.
+        sampling: ``max_new_tokens``, ``temperature`` and (optional) ``top_k`` and ``use_kv_cache``.
         device: Where the packed batch goes.
         ctx: Autocast context.
 
@@ -143,7 +146,8 @@ def sample_batch(model: nn.Module, prompts: list[list[int]], sampling: dict, dev
     model.eval()
     start = time.perf_counter()
     responses = generate(model, prompts, sampling["max_new_tokens"], sampling["temperature"],
-                         sampling.get("top_k"), ctx=ctx)
+                         sampling.get("top_k"), ctx=ctx, use_cache=sampling.get("use_kv_cache", False),
+                         top_p=sampling.get("top_p"))
     seconds = time.perf_counter() - start
     batch = {k: v.to(device) for k, v in pack(prompts, responses).items()}
     n_tokens = sum(len(r) for r in responses)

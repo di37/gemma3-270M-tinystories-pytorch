@@ -3,6 +3,7 @@
 import torch
 import torch.nn as nn
 
+from block.kv_cache import CachedStep, KVCache, apply_rope_rows
 from block.rms_norm import RMSNorm
 from block.rope import apply_rope
 
@@ -78,18 +79,8 @@ class GroupedQueryAttention(nn.Module):
         else:
             self.scaling = (head_dim) ** -0.5
 
-    def forward(self, x: torch.Tensor, mask: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        """Attends every position to the unmasked positions.
-
-        Args:
-            x: Hidden states of shape ``(B, T, d_in)``.
-            mask: Boolean ``(T, T)``; ``True`` marks the pairs that may *not* attend.
-            cos: RoPE cosine table ``(context_length, head_dim)``.
-            sin: RoPE sine table ``(context_length, head_dim)``.
-
-        Returns:
-            Tensor of shape ``(B, T, d_in)``.
-        """
+    def _project(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Queries ``(B, num_heads, T, head_dim)``, keys and values ``(B, num_kv_groups, T, head_dim)``, QK-normed."""
         b, num_tokens, _ = x.shape
 
         # Apply projections
@@ -107,10 +98,12 @@ class GroupedQueryAttention(nn.Module):
             queries = self.q_norm(queries)
         if self.k_norm:
             keys = self.k_norm(keys)
+        return queries, keys, values
 
-        # Apply RoPE
-        queries = apply_rope(queries, cos, sin)
-        keys = apply_rope(keys, cos, sin)
+    def _attend(self, queries: torch.Tensor, keys: torch.Tensor, values: torch.Tensor,
+                mask: torch.Tensor) -> torch.Tensor:
+        """Masked softmax attention of rotated queries over rotated keys, then the output projection."""
+        b, _, num_tokens, _ = queries.shape
 
         # Expand K and V to match number of heads
         keys = keys.repeat_interleave(self.group_size, dim=1)
@@ -126,3 +119,39 @@ class GroupedQueryAttention(nn.Module):
 
         context = (attn_weights @ values).transpose(1, 2).reshape(b, num_tokens, self.d_out)
         return self.out_proj(context)
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        """Attends every position to the unmasked positions.
+
+        Args:
+            x: Hidden states of shape ``(B, T, d_in)``.
+            mask: Boolean ``(T, T)``; ``True`` marks the pairs that may *not* attend.
+            cos: RoPE cosine table ``(context_length, head_dim)``.
+            sin: RoPE sine table ``(context_length, head_dim)``.
+
+        Returns:
+            Tensor of shape ``(B, T, d_in)``.
+        """
+        queries, keys, values = self._project(x)
+
+        # Apply RoPE
+        queries = apply_rope(queries, cos, sin)
+        keys = apply_rope(keys, cos, sin)
+        return self._attend(queries, keys, values, mask)
+
+    def forward_cached(self, x: torch.Tensor, cache: KVCache, step: CachedStep) -> tuple[torch.Tensor, KVCache]:
+        """Attends the new tokens to the cached ones plus themselves, and caches their keys and values.
+
+        Args:
+            x: Hidden states of the new tokens ``(B, T, d_in)``.
+            cache: This layer's cache (``n_kv_groups`` heads, keys already rotated).
+            step: Slots, mask and RoPE rows of the new tokens for this layer's attention type.
+
+        Returns:
+            ``(output (B, T, d_in), the cache with the new tokens appended)``.
+        """
+        queries, keys, values = self._project(x)
+        queries = apply_rope_rows(queries, step.cos, step.sin)
+        keys = apply_rope_rows(keys, step.cos, step.sin)
+        cache, keys, values = cache.append(keys, values, step.slots)
+        return self._attend(queries, keys, values, step.mask), cache

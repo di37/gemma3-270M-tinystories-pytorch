@@ -1,0 +1,18 @@
+{
+  "_notes": [
+    "Size preset 'tiny' (config/sizes/tiny/): the 2-layer, 64-wide model, for the tutorial checker and CI. Seconds to minutes per stage, even on a CPU; its numbers show that the pipeline runs, not that it learns much.",
+    "16 held-out prompts, 64 new tokens, the shipped seed and sampling settings.",
+    "Results go to runs/tutorial/tiny/eval/eval_results.json; tutorial/code/rebuild.py shows the command."
+  ],
+  "valid_file": "data/instruct/TinyStories-Instruct-valid.txt",
+  "num_prompts": 16,
+  "batch_size": 8,
+  "max_new_tokens": 64,
+  "temperature": 0.8,
+  "top_k": 50,
+  "num_samples_to_print": 3,
+  "seed": 2024,
+  "out": "runs/tutorial/tiny/eval/eval_results.json",
+  "top_p": null,
+  "use_kv_cache": false
+}

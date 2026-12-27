@@ -1,0 +1,34 @@
+{
+  "_notes": [
+    "Size preset 'small' (config/sizes/small/), the tutorial's default: the 6-layer, 256-wide model. The whole chain runs on a laptop GPU in about an hour and a half (measured on an Apple M4 Max).",
+    "10,000 train pairs (half the shipped 20,000; records 20,000 onward), the shipped 600 held-out pairs, max_len 384.",
+    "Every learning rate is 10x the shipped one (as in this preset's training_config.json), so a short run on a small model shows visible change.",
+    "Logs and results go to runs/tutorial/small/reward_model/. Checkpoint paths are command-line flags (--init/--sft/--reward_model/--out); the tutorial passes paths under runs/tutorial/small/, so data/models/ is never touched. tutorial/code/rebuild.py shows every command.",
+    "logger 'local': the tutorial's runs never go to W&B, so the log is always where the chapter says."
+  ],
+  "train_file": "data/instruct/TinyStories-Instruct-train.txt",
+  "valid_file": "data/instruct/TinyStories-Instruct-valid.txt",
+  "train_skip": 20000,
+  "num_train_pairs": 10000,
+  "num_eval_pairs": 600,
+  "rejection_mix": {
+    "other_story": 1.0,
+    "truncated": 1.0,
+    "shuffled": 1.0
+  },
+  "max_len": 384,
+  "batch_size": 8,
+  "epochs": 1,
+  "learning_rate": 0.0001,
+  "min_lr": 1e-05,
+  "warmup_steps": 50,
+  "weight_decay": 0.01,
+  "grad_clip": 1.0,
+  "eval_interval": 250,
+  "seed": 1234,
+  "logger": "local",
+  "log_path": "runs/tutorial/small/reward_model/reward_log.jsonl",
+  "loss": "bradley_terry",
+  "margin": 1.0,
+  "precision": "autocast"
+}

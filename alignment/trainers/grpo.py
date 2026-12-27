@@ -8,6 +8,7 @@ import time
 import torch
 
 from alignment.models.checkpoints import save_lm
+from alignment.rl.entropy import entropy_coef
 from alignment.rl.grpo import group_advantages, grpo_update
 from alignment.rl.rollout import (
     eos_rate,
@@ -29,6 +30,7 @@ class GRPOTrainer(BaseTrainer):
         models: Policy LM, frozen reference and frozen reward model.
         model: The policy LM being optimised.
         prompts: The prompt pool, cycled in order.
+        entropy_coef: Weight of the optional entropy bonus (config key ``"entropy_coef"``, default 0).
     """
 
     project = "gemma3-grpo"
@@ -43,7 +45,8 @@ class GRPOTrainer(BaseTrainer):
             runtime: Device and precision.
         """
         super().__init__(args, cfg, runtime)
-        self.models = RLModels.load(args, runtime.device)
+        self.entropy_coef = entropy_coef(cfg)   # validated before the models load
+        self.models = RLModels.load(args, runtime.device, runtime.param_dtype)
         self.model = self.models.policy
         self.prompts = load_prompts(args, cfg, self.models.model_config["context_length"])
 
@@ -111,6 +114,8 @@ class GRPOTrainer(BaseTrainer):
                     f"| loss {m['loss']:+.4f} | kl {m['kl']:.4f} | clipfrac {m['clipfrac']:.3f} "
                     f"| len {m['response_len']:.0f} | eos {m['eos_rate']:.2f} "
                     f"| gen {m['gen_tokens_per_s']:.0f} tokens/s | {m['step_seconds']:.1f}s/step")
+        if "entropy" in m:
+            progress += f" | entropy {m['entropy']:.3f}"
         return m, progress
 
     def save_checkpoint(self, step: int) -> None:

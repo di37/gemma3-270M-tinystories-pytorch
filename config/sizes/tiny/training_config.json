@@ -1,0 +1,21 @@
+{
+  "_notes": [
+    "Pre-training of the 'tiny' preset: 400 micro-batches of 4 x 128 tokens (205k tokens), one optimizer update every 4 micro-batches (100 updates), an evaluation every 40 micro-batches.",
+    "learning_rate 1e-3 (10x the full run's 1e-4) and min_lr 1e-4, so that a few hundred steps show visible progress. About 30 s on an Apple M4 Max GPU.",
+    "device, dtype, ptdtype and logger as in config/training_config.json: CUDA, then the Apple GPU, then the CPU; bf16 autocast over float32 weights; W&B only when you are logged in.",
+    "Output: runs/tutorial/tiny/pretrain/ (02_pre_training.py --out_dir); tutorial/code/rebuild.py shows the command."
+  ],
+  "learning_rate": 0.001,
+  "max_iters": 400,
+  "warmup_steps": 16,
+  "min_lr": 0.0001,
+  "eval_iters": 40,
+  "batch_size": 4,
+  "block_size": 128,
+  "gradient_accumulation_steps": 4,
+  "device": "cuda",
+  "dtype": "bfloat16",
+  "ptdtype": "float32",
+  "logger": "auto",
+  "precision": "autocast"
+}

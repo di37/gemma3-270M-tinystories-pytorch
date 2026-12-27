@@ -14,7 +14,7 @@
   "max_new_tokens": 256,
   "temperature": 1.0,
   "top_k": 50,
-  "learning_rate": 2e-6,
+  "learning_rate": 2e-06,
   "kl_coef": 0.05,
   "clip_eps": 0.2,
   "grpo_epochs": 2,
@@ -22,5 +22,9 @@
   "save_every": 50,
   "seed": 1234,
   "logger": "auto",
-  "log_path": "data/models/grpo_log.jsonl"
+  "log_path": "data/models/grpo_log.jsonl",
+  "entropy_coef": 0.0,
+  "top_p": null,
+  "use_kv_cache": false,
+  "precision": "autocast"
 }

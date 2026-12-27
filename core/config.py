@@ -14,6 +14,8 @@ from typing import Any
 
 import torch
 
+from core.precision import DEFAULT_PRECISION, check_precision
+
 MODEL_CONFIG_PATH = "config/model_config.json"
 TRAINING_CONFIG_PATH = "config/training_config.json"
 
@@ -80,8 +82,12 @@ class TrainingConfig:
         gradient_accumulation_steps: Micro-batches per optimizer update.
         device: Preferred CUDA device when one is available (e.g. ``"cuda"``).
         dtype: Autocast dtype on CUDA (``"bfloat16"``; ``"float16"`` without bf16 support).
-        ptdtype: Dtype of the stored ("master") weights.
+        ptdtype: Dtype of the stored weights in ``"autocast"`` precision (float32).
         logger: ``"auto"``, ``"wandb"`` or ``"local"``.
+        precision: ``"autocast"`` (default: float32 weights, bf16 autocast), ``"bf16_master"`` (bf16
+            weights, float32 master copy in the optimizer; Stanford CS336 / Micikevicius et al. 2017) or ``"bf16_pure"``
+            (bf16 weights without a master copy, a demonstration that loses updates); see
+            ``core/precision.py``.
     """
 
     learning_rate: float
@@ -96,6 +102,15 @@ class TrainingConfig:
     dtype: str = "bfloat16"
     ptdtype: str = "float32"
     logger: str = "auto"
+    precision: str = DEFAULT_PRECISION
+
+    def __post_init__(self) -> None:
+        """Validates ``precision``.
+
+        Raises:
+            ValueError: If ``precision`` is unknown.
+        """
+        check_precision(self.precision)
 
     @classmethod
     def from_json(cls, path: str | os.PathLike = TRAINING_CONFIG_PATH) -> TrainingConfig:
@@ -108,7 +123,7 @@ class TrainingConfig:
             The config.
 
         Raises:
-            ValueError: If a key is unknown or a required key is missing.
+            ValueError: If a key is unknown, a required key is missing or ``precision`` is invalid.
         """
         values = load_json_config(path)
         known = {f.name for f in fields(cls)}
@@ -117,12 +132,15 @@ class TrainingConfig:
             raise ValueError(f"{path}: unknown training config keys {unknown}; expected some of {sorted(known)}")
         try:
             return cls(**values)
-        except TypeError as err:
+        except (TypeError, ValueError) as err:
             raise ValueError(f"{path}: {err}") from err
 
     @property
     def param_dtype(self) -> torch.dtype:
-        """The ``torch.dtype`` of the master weights (float32 unless ``ptdtype`` says bfloat16)."""
+        """The ``torch.dtype`` of the weights in ``"autocast"`` precision (float32 unless ``ptdtype`` says bfloat16).
+
+        ``Runtime.resolve`` uses bfloat16 instead in the bf16 precision modes.
+        """
         return {"float32": torch.float32, "bfloat16": torch.bfloat16}[self.ptdtype]
 
     def logged_hyperparameters(self) -> dict[str, Any]:

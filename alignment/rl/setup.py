@@ -10,6 +10,7 @@ import argparse
 import copy
 from dataclasses import dataclass
 
+import torch
 import torch.nn as nn
 
 from alignment.cli import capped
@@ -34,17 +35,19 @@ class RLModels:
     model_config: dict
 
     @classmethod
-    def load(cls, args: argparse.Namespace, device: str) -> RLModels:
+    def load(cls, args: argparse.Namespace, device: str, dtype: torch.dtype = torch.float32) -> RLModels:
         """Loads the SFT model (policy and reference) and the reward model.
 
         Args:
             args: Parsed arguments with ``sft``, ``reward_model`` and ``model_config``.
             device: Where the models go.
+            dtype: Weight dtype of the policy and of the reference (a copy of the initial policy, so the
+                KL term starts at zero); bfloat16 in the bf16 precision modes. The reward model stays float32.
 
         Returns:
             The three models and the model config.
         """
-        lm, model_config, _ = load_lm(args.sft, args.model_config, what="SFT model")
+        lm, model_config, _ = load_lm(args.sft, args.model_config, what="SFT model", dtype=dtype)
         reference = frozen(copy.deepcopy(lm)).to(device)
         reward_model = frozen(load_reward_model(args.reward_model)).to(device)
         return cls(policy=lm.to(device), reference=reference, reward_model=reward_model, model_config=model_config)

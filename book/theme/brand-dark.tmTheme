@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Syntax colours for code on the brand's navy code blocks (book copy only). -->
+<plist version="1.0">
+<dict>
+  <key>name</key><string>Brand Dark</string>
+  <key>settings</key>
+  <array>
+    <dict>
+      <key>settings</key>
+      <dict>
+        <key>background</key><string>#0B1E3D</string>
+        <key>foreground</key><string>#E0F2FE</string>
+      </dict>
+    </dict>
+    <dict>
+      <key>name</key><string>Comment</string>
+      <key>scope</key><string>comment, punctuation.definition.comment</string>
+      <key>settings</key><dict><key>foreground</key><string>#8197B8</string><key>fontStyle</key><string>italic</string></dict>
+    </dict>
+    <dict>
+      <key>name</key><string>Keyword</string>
+      <key>scope</key><string>keyword, storage.type, storage.modifier, keyword.operator.logical, keyword.operator.word</string>
+      <key>settings</key><dict><key>foreground</key><string>#22D3EE</string><key>fontStyle</key><string>bold</string></dict>
+    </dict>
+    <dict>
+      <key>name</key><string>String</string>
+      <key>scope</key><string>string, punctuation.definition.string</string>
+      <key>settings</key><dict><key>foreground</key><string>#FCD34D</string></dict>
+    </dict>
+    <dict>
+      <key>name</key><string>Number and constant</string>
+      <key>scope</key><string>constant.numeric, constant.language, constant.character, support.constant</string>
+      <key>settings</key><dict><key>foreground</key><string>#FDBA74</string></dict>
+    </dict>
+    <dict>
+      <key>name</key><string>Function and class names</string>
+      <key>scope</key><string>entity.name.function, entity.name.class, entity.name.type, support.function, support.type, variable.function, meta.function-call.generic</string>
+      <key>settings</key><dict><key>foreground</key><string>#7DD3FC</string></dict>
+    </dict>
+    <dict>
+      <key>name</key><string>Decorator and command</string>
+      <key>scope</key><string>entity.name.function.decorator, meta.decorator, support.function.builtin.shell, entity.name.command</string>
+      <key>settings</key><dict><key>foreground</key><string>#5EEAD4</string></dict>
+    </dict>
+    <dict>
+      <key>name</key><string>Parameters and self</string>
+      <key>scope</key><string>variable.parameter, variable.language</string>
+      <key>settings</key><dict><key>foreground</key><string>#BAE6FD</string><key>fontStyle</key><string>italic</string></dict>
+    </dict>
+    <dict>
+      <key>name</key><string>JSON keys</string>
+      <key>scope</key><string>meta.mapping.key string, support.type.property-name</string>
+      <key>settings</key><dict><key>foreground</key><string>#7DD3FC</string></dict>
+    </dict>
+    <dict>
+      <key>name</key><string>Shell variables</string>
+      <key>scope</key><string>variable.other.readwrite.shell, punctuation.definition.variable.shell, variable.other.normal.shell</string>
+      <key>settings</key><dict><key>foreground</key><string>#A5F3FC</string></dict>
+    </dict>
+  </array>
+</dict>
+</plist>

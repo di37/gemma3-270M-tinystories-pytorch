@@ -4,7 +4,8 @@
    reward-model score on the last response token (``kl_shaped_rewards``).
 2. Advantages with GAE from those rewards and the value head (``gae``, ``masked_whiten``).
 3. Clipped surrogate loss for the policy, clipped value loss (``ppo_policy_loss``, ``ppo_value_loss``).
-4. A few passes (``ppo_epochs``) over the same rollout batch (``ppo_update``).
+4. A few passes (``ppo_epochs``) over the same rollout batch (``ppo_update``), optionally with an
+   entropy bonus ``- entropy_coef * H`` (``alignment/rl/entropy.py``; off by default).
 
 The policy model itself (``PolicyWithValue``) lives in ``alignment/models/policy.py``.
 """
@@ -16,8 +17,10 @@ from contextlib import AbstractContextManager
 import torch
 
 from alignment.models.policy import PolicyWithValue
+from alignment.rl.entropy import entropy_coef, masked_entropy
 from alignment.rl.masked import masked_mean, masked_whiten
 from alignment.rl.rollout import token_logprobs
+from core.precision import clip_grad_norm_
 
 
 def last_action_index(action_mask: torch.Tensor) -> torch.Tensor:
@@ -142,7 +145,8 @@ def prepare_advantages(rollout: dict[str, torch.Tensor], cfg: dict) -> dict[str,
     return {**rollout, "rewards": rewards, "advantages": masked_whiten(advantages, mask), "returns": returns}
 
 
-def clip_grad_norms(policy: PolicyWithValue, max_norm: float) -> tuple[float, float]:
+def clip_grad_norms(policy: PolicyWithValue, max_norm: float,
+                    optimizer: torch.optim.Optimizer | None = None) -> tuple[float, float]:
     """Clips the language model's and the value head's gradients separately.
 
     One shared clip would let a large value-head gradient shrink the language model's step
@@ -151,12 +155,14 @@ def clip_grad_norms(policy: PolicyWithValue, max_norm: float) -> tuple[float, fl
     Args:
         policy: The policy with its value head.
         max_norm: Maximum norm of each group.
+        optimizer: The optimizer about to step; a ``MasterWeightOptimizer`` is clipped on its fp32
+            master gradients (``None``: clip the parameters' own gradients).
 
     Returns:
         ``(lm_norm, value_norm)`` before clipping.
     """
-    lm_norm = torch.nn.utils.clip_grad_norm_(policy.lm.parameters(), max_norm)
-    value_norm = torch.nn.utils.clip_grad_norm_(policy.value_head.parameters(), max_norm)
+    lm_norm = clip_grad_norm_(optimizer, policy.lm.parameters(), max_norm)
+    value_norm = clip_grad_norm_(optimizer, policy.value_head.parameters(), max_norm)
     return float(lm_norm), float(value_norm)
 
 
@@ -168,15 +174,19 @@ def ppo_update(policy: PolicyWithValue, optimizer: torch.optim.Optimizer, rollou
         policy: The policy with its value head.
         optimizer: Its optimizer.
         rollout: Output of ``prepare_advantages``.
-        cfg: PPO config (``ppo_epochs``, ``clip_eps``, ``value_clip``, ``vf_coef``, ``grad_clip``).
+        cfg: PPO config (``ppo_epochs``, ``clip_eps``, ``value_clip``, ``vf_coef``, ``grad_clip`` and the
+            optional ``entropy_coef``, default 0).
         ctx: Autocast context of the forward passes.
 
     Returns:
-        ``policy_loss``, ``value_loss``, ``clipfrac`` and ``approx_kl`` averaged over the epochs.
+        ``policy_loss``, ``value_loss``, ``clipfrac`` and ``approx_kl`` averaged over the epochs, plus
+        ``entropy`` (mean over response tokens) when ``entropy_coef > 0``.
     """
     policy.train()
     mask = rollout["action_mask"]
+    coef = entropy_coef(cfg)
     totals = {"policy_loss": 0.0, "value_loss": 0.0, "clipfrac": 0.0, "approx_kl": 0.0}
+    totals.update({"entropy": 0.0} if coef > 0 else {})
     for _ in range(cfg["ppo_epochs"]):
         with ctx:
             logits, values = policy(rollout["input_ids"])
@@ -185,11 +195,14 @@ def ppo_update(policy: PolicyWithValue, optimizer: torch.optim.Optimizer, rollou
                                             cfg["clip_eps"])
         v_loss = ppo_value_loss(values[:, :-1], rollout["old_values"], rollout["returns"], mask, cfg["value_clip"])
         loss = pg_loss + cfg["vf_coef"] * v_loss
-        optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        clip_grad_norms(policy, cfg["grad_clip"])
-        optimizer.step()
         stats = {"policy_loss": pg_loss, "value_loss": v_loss, "clipfrac": clipfrac,
                  "approx_kl": masked_mean(rollout["old_logprobs"] - logprobs.detach(), mask)}
+        if coef > 0:
+            stats["entropy"] = masked_entropy(logits, mask)
+            loss = loss - coef * stats["entropy"]
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        clip_grad_norms(policy, cfg["grad_clip"], optimizer)
+        optimizer.step()
         totals = {k: totals[k] + float(stats[k].detach()) / cfg["ppo_epochs"] for k in totals}
     return totals

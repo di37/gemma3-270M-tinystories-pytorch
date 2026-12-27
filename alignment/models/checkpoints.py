@@ -9,6 +9,10 @@
     data/models/grpo_policy.pt        {"model": state_dict, "model_config": {...}, ...}
 
 Every file after pre-training carries its model_config, so later stages rebuild the right shape.
+Weights are saved in the dtype they were trained in: float32 with ``"precision": "autocast"`` (the
+default), bfloat16 with ``"bf16_master"`` or ``"bf16_pure"`` (the reward and value heads stay float32;
+the float32 master copy lives only in the optimizer). Every loader builds a float32 model unless told
+otherwise, and ``load_state_dict`` casts bfloat16 weights into it.
 """
 
 from __future__ import annotations
@@ -26,16 +30,17 @@ from core.config import load_model_config
 from core.io import atomic_torch_save
 
 
-def build_lm(model_config: dict) -> Gemma3Model:
-    """A ``Gemma3Model`` with float32 weights (as pre-training builds it) from a JSON-style config.
+def build_lm(model_config: dict, dtype: torch.dtype = torch.float32) -> Gemma3Model:
+    """A ``Gemma3Model`` from a JSON-style config, float32 weights by default (as pre-training builds it).
 
     Args:
         model_config: Model shape; its ``"dtype"`` entry (a name) is ignored.
+        dtype: Weight dtype; bfloat16 for a stage trained with a bf16 ``"precision"``.
 
     Returns:
         A freshly initialised model on the CPU.
     """
-    return Gemma3Model({**model_config, "dtype": torch.float32})
+    return Gemma3Model({**model_config, "dtype": dtype})
 
 
 def json_config(model_config: dict) -> dict:
@@ -61,12 +66,17 @@ def _load(path: str | os.PathLike, what: str) -> Any:
     return torch.load(path, map_location="cpu", weights_only=True)
 
 
-def load_pretrained(path: str | os.PathLike, model_config_path: str | os.PathLike) -> tuple[Gemma3Model, dict]:
+def load_pretrained(path: str | os.PathLike, model_config_path: str | os.PathLike,
+                    dtype: torch.dtype = torch.float32) -> tuple[Gemma3Model, dict]:
     """The pre-trained model from ``02_pre_training.py``.
+
+    The file holds float32 weights (``"precision": "autocast"``) or bfloat16 weights (the bf16 modes);
+    either loads into a model of any ``dtype`` (``load_state_dict`` casts).
 
     Args:
         path: ``best_model_params.pt`` (a bare state dict).
         model_config_path: The model config it was trained with.
+        dtype: Weight dtype of the returned model.
 
     Returns:
         ``(model on the CPU, model_config as stored in later checkpoints)``.
@@ -75,19 +85,20 @@ def load_pretrained(path: str | os.PathLike, model_config_path: str | os.PathLik
         SystemExit: If the weights file does not exist.
     """
     model_config = load_model_config(model_config_path)
-    model = build_lm(model_config)
+    model = build_lm(model_config, dtype)
     model.load_state_dict(_load(path, "pre-trained weights"))
     return model, json_config(model_config)
 
 
 def load_lm(path: str | os.PathLike, fallback_config_path: str | os.PathLike | None = None,
-            what: str = "policy checkpoint") -> tuple[Gemma3Model, dict, dict]:
-    """An SFT / PPO / GRPO language model.
+            what: str = "policy checkpoint", dtype: torch.dtype = torch.float32) -> tuple[Gemma3Model, dict, dict]:
+    """An SFT / PPO / GRPO language model (saved with float32 or, from a bf16 mode, bfloat16 weights).
 
     Args:
         path: The checkpoint.
         fallback_config_path: Model config used when the checkpoint carries none.
         what: Name used in the error message.
+        dtype: Weight dtype of the returned model (``load_state_dict`` casts the saved weights).
 
     Returns:
         ``(model on the CPU, model_config, the full checkpoint dict)``.
@@ -97,7 +108,7 @@ def load_lm(path: str | os.PathLike, fallback_config_path: str | os.PathLike | N
     """
     ckpt = _load(path, what)
     model_config = ckpt.get("model_config") or load_model_config(fallback_config_path)
-    model = build_lm(model_config)
+    model = build_lm(model_config, dtype)
     model.load_state_dict(ckpt["model"])
     return model, model_config, ckpt
 
