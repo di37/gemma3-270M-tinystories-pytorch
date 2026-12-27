@@ -12,5 +12,7 @@
   "top_k": 50,
   "num_samples_to_print": 3,
   "seed": 2024,
-  "out": "data/models/eval_results.json"
+  "out": "data/models/eval_results.json",
+  "top_p": null,
+  "use_kv_cache": false
 }

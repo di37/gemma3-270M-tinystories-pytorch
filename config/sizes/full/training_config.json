@@ -1,0 +1,18 @@
+{
+  "_notes": [
+    "Size preset 'full' (config/sizes/full/): the same values as config/training_config.json, the real 270M pre-training run (150,000 micro-batches of 8 x 512 tokens)."
+  ],
+  "learning_rate": 0.0001,
+  "max_iters": 150000,
+  "warmup_steps": 1000,
+  "min_lr": 1e-05,
+  "eval_iters": 500,
+  "batch_size": 8,
+  "block_size": 512,
+  "gradient_accumulation_steps": 32,
+  "device": "cuda",
+  "dtype": "bfloat16",
+  "ptdtype": "float32",
+  "logger": "auto",
+  "precision": "autocast"
+}

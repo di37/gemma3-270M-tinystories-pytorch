@@ -11,17 +11,24 @@
   "train_skip": 20000,
   "num_train_pairs": 20000,
   "num_eval_pairs": 600,
-  "rejection_mix": {"other_story": 1.0, "truncated": 1.0, "shuffled": 1.0},
+  "rejection_mix": {
+    "other_story": 1.0,
+    "truncated": 1.0,
+    "shuffled": 1.0
+  },
   "max_len": 384,
   "batch_size": 8,
   "epochs": 1,
-  "learning_rate": 1e-5,
-  "min_lr": 1e-6,
+  "learning_rate": 1e-05,
+  "min_lr": 1e-06,
   "warmup_steps": 50,
   "weight_decay": 0.01,
   "grad_clip": 1.0,
   "eval_interval": 500,
   "seed": 1234,
   "logger": "auto",
-  "log_path": "data/models/reward_log.jsonl"
+  "log_path": "data/models/reward_log.jsonl",
+  "loss": "bradley_terry",
+  "margin": 1.0,
+  "precision": "autocast"
 }

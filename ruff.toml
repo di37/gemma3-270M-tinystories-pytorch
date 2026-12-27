@@ -1,0 +1,10 @@
+# Lint settings for `ruff check` (pyflakes, pycodestyle, bugbear).
+line-length = 120
+extend-exclude = ["*.ipynb"]   # the notebook keeps its original cells
+
+[lint]
+select = ["F", "E", "W", "B"]
+
+[lint.per-file-ignores]
+# Tutorial scripts put the repository root on sys.path (tutorial_lib) before importing the project.
+"tutorial/code/**/*.py" = ["E402"]

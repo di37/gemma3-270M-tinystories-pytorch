@@ -1,0 +1,30 @@
+{
+  "_notes": [
+    "The tutorial's default model: the Gemma 3 270M shape (config/model_config.json) scaled down so that the whole chain (pre-training, SFT, reward model, PPO, GRPO, evaluation) runs on a laptop GPU.",
+    "6 layers in the full model's pattern (5 sliding + 1 global), 256-wide embeddings, 4 query heads of 64 channels sharing 1 key/value head (multi-query attention, as in the full model), feed-forward 768 wide (3x, as 2048/640 in the full model).",
+    "sliding_window 128 and query_pre_attn_scalar 64 (= head_dim, as 256 = head_dim in the full model). context_length 1024 covers pre-training's 512-token blocks and SFT/RL sequences up to 384 + 256 tokens.",
+    "About 30M parameters, 25.7M of them in the 50,257-token embedding and output layers."
+  ],
+  "vocab_size": 50257,
+  "context_length": 1024,
+  "emb_dim": 256,
+  "n_heads": 4,
+  "n_layers": 6,
+  "hidden_dim": 768,
+  "head_dim": 64,
+  "qk_norm": true,
+  "n_kv_groups": 1,
+  "rope_local_base": 10000.0,
+  "rope_base": 1000000.0,
+  "sliding_window": 128,
+  "layer_types": [
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "full_attention"
+  ],
+  "dtype": "bfloat16",
+  "query_pre_attn_scalar": 64
+}

@@ -53,31 +53,70 @@ This trade-off prioritizes training efficiency and accessibility while maintaini
 
 ```
 gemma3-270m/
-├── 01_data_preparation.py      # Data preprocessing and tokenization
-├── 02_pre_training.py          # Model training script with W&B logging
+├── 01_data_preparation.py      # Data preparation (TinyStoriesPreparer)
+├── 02_pre_training.py          # Pre-training (PreTrainer), W&B or local logging, resume
 ├── 03_inference.ipynb          # Inference and generation notebook
+├── sample.py                   # Stories from any checkpoint (temperature, top-k, top-p)
+├── evaluate_checkpoint.py      # Validation loss and perplexity of a checkpoint
+├── visualize_attention.py      # Attention heatmaps (PNG or TensorBoard)
+├── 04_sft.py ... 08_evaluate.py  # Alignment stages (see "Alignment stages" below)
 ├── architecture/               # Model architecture implementation
-│   ├── gemma3.py               # Main Gemma3Model class
-│   └── model_config.py         # Model configuration loader
+│   └── gemma3.py               # Gemma3Model (hidden_states, logits, forward, generate)
 ├── block/                      # Transformer building blocks
 │   ├── attention.py            # Grouped Query Attention
 │   ├── feedforward.py          # GeGLU feedforward network (gated GELU)
 │   ├── transformer.py          # Transformer block with dual norm
+│   ├── kv_cache.py             # KVCache, RollingKVCache (sliding layers), attention sinks
 │   ├── rope.py                 # Rotary position embeddings
 │   └── rms_norm.py             # RMS normalization
+├── core/                       # Shared by pre-training and alignment
+│   ├── config.py               # JSON config loading, TrainingConfig
+│   ├── runtime.py              # Runtime: device and precision
+│   ├── run_logger.py           # RunLogger: local JSONL, plus W&B or TensorBoard
+│   ├── io.py                   # atomic_torch_save
+│   ├── precision.py            # "precision": autocast, bf16_master or bf16_pure
+│   ├── master_weights.py       # MasterWeightOptimizer: fp32 master copy of bf16 weights
+│   └── sampling.py             # sample_next: temperature / top-k / top-p / greedy
 ├── config/                     # Configuration files
 │   ├── model_config.json       # Model hyperparameters
-│   └── training_config.json    # Training hyperparameters
-├── data_processor/             # Data processing utilities
-│   └── process.py              # Tokenization functions
-├── training/                   # Training utilities
-│   ├── get_batch.py            # Batch generation
-│   ├── loss.py                 # Loss estimation
-│   └── training_config.py      # Training configuration
+│   ├── training_config.json    # Pre-training hyperparameters
+│   └── {sft,reward,ppo,grpo,eval}_config.json  # Alignment stages
+├── data_processor/             # Data processing
+│   ├── preparer.py             # TinyStoriesPreparer: download, tokenize, write .bin files
+│   ├── process.py              # Tokenization functions
+│   ├── byte_tokenizer.py       # ByteTokenizer
+│   ├── bpe.py                  # BPETrainer, BPETokenizer
+│   └── tokenizer_compare.py    # Bytes vs BPE vs GPT-2, characters per token
+├── training/                   # Pre-training
+│   ├── pre_trainer.py          # PreTrainer: the training loop
+│   ├── batching.py             # MemmapBatcher: get_batch
+│   ├── loss.py                 # LossEstimator: estimate_loss
+│   ├── checkpoint.py           # TrainingCheckpoint, TrainingState (resume)
+│   └── lr_schedule.py          # build_lr_scheduler: warmup + cosine
+├── alignment/                  # SFT, reward model, PPO, GRPO, evaluation
+│   ├── cli.py                  # Command-line arguments of scripts 04-08
+│   ├── data/                   # Instruct records, prompt template, SFT examples, preference pairs
+│   ├── models/                 # RewardModel, PolicyWithValue, checkpoint files
+│   ├── rl/                     # Sampling, rollouts, PPO and GRPO maths
+│   ├── trainers/               # BaseTrainer, SFTTrainer, RewardModelTrainer, PPOTrainer, GRPOTrainer
+│   └── evaluation/             # Evaluator, metrics
+├── moe/                        # Mixture of experts: router, MoE layer and block, MoEGemma3Model
+├── analysis/                   # Checkpoint loading, generation, perplexity, attention maps
+├── config/sizes/{tiny,small,full}/  # Size presets of every config, used by the tutorial
+├── scripts/golden_master.py    # Records every stage's numbers to prove a refactor changed nothing
+├── tests/                      # pytest suite
+├── tutorial/                   # The step-by-step tutorial (NN-*.md chapters)
+│   ├── code/                   # Every script the chapters run, by topic, plus rebuild.py
+│   └── check_tutorial.py       # Runs the chapters' commands and stops at the first failure
+├── book/                       # Builds the tutorial into one Typst PDF (book/README.md)
+├── docs/cs336-coverage.md      # Stanford CS336 lectures and where this repo covers them
+├── .github/workflows/ci.yml    # Tests and lint on every push
 └── data/                       # Data storage
     ├── models/                 # Saved model checkpoints
     └── processed_datasets/     # Processed training data
 ```
+
+[ARCHITECTURE.md](ARCHITECTURE.md) maps every package to its responsibilities and main classes.
 
 ## Training Details
 
@@ -101,10 +140,10 @@ gemma3-270m/
 - **Optimizer**: AdamW with β₁=0.9, β₂=0.95, weight decay=0.1
 
 ### Training Features
-- Weights & Biases integration for experiment tracking (optional: without a W&B login, logs go to `data/models/train_log.jsonl`)
+- Logging to `data/models/train_log.jsonl`, plus Weights & Biases when you are logged in, or TensorBoard (`"logger": "tensorboard"`)
 - Gradient clipping (max norm 0.5)
-- Best model checkpointing based on validation loss
-- Mixed precision training with automatic scaling
+- Best model checkpointing based on validation loss; exact resume after an interruption
+- Mixed precision (`"precision"`): `autocast` (default: fp32 weights, bf16 autocast), `bf16_master` (bf16 weights with an fp32 master copy and fp32 optimizer states, the recipe taught in Stanford CS336, Micikevicius et al. 2017) or `bf16_pure` (a demonstration that loses updates)
 
 ## Usage
 
@@ -128,7 +167,7 @@ Open `03_inference.ipynb` in Jupyter to:
 
 ## Alignment stages
 
-After pre-training, scripts 04–08 turn the story model into one that follows instructions, then align it with a reward model. Their code is in `alignment/`, built around the unchanged baseline model. The task comes from [TinyStoriesInstruct](https://huggingface.co/datasets/roneneldan/TinyStoriesInstruct). Its two text files are downloaded to `data/instruct/` on first use (train 2.7 GB, valid 27 MB). Every prompt uses one short template:
+After pre-training, scripts 04–08 turn the story model into one that follows instructions, then align it with a reward model. Their code is in `alignment/` (one trainer class per stage, see [ARCHITECTURE.md](ARCHITECTURE.md)), built around the baseline model. The task comes from [TinyStoriesInstruct](https://huggingface.co/datasets/roneneldan/TinyStoriesInstruct). Its two text files are downloaded to `data/instruct/` on first use (train 2.7 GB, valid 27 MB). Every prompt uses one short template:
 
 ```
 Write a story.
@@ -140,22 +179,32 @@ Story:
 
 Only the fields a record has are listed. The response is the story followed by `<|endoftext|>` (id 50256, also used for padding).
 
-| Script | Config | Reads | Writes | What it does |
-|---|---|---|---|---|
-| `04_sft.py` | `config/sft_config.json` | `best_model_params.pt` | `sft_model.pt` | Supervised fine-tuning on prompt → story pairs. The loss covers response tokens only. |
-| `05_reward_model.py` | `config/reward_config.json` | `sft_model.pt` | `reward_model.pt` | SFT backbone plus a linear score head on the last real token, trained with a Bradley–Terry loss. Each pair sets the record's own story against a damaged version: another record's story, the story cut short, or its sentences shuffled. Prints held-out accuracy for each type. |
-| `06_ppo.py` | `config/ppo_config.json` | `sft_model.pt`, `reward_model.pt` | `ppo_policy.pt` | PPO with a value head on detached hidden states, a frozen SFT reference, a per-token KL penalty, GAE and a clipped loss. |
-| `07_grpo.py` | `config/grpo_config.json` | `sft_model.pt`, `reward_model.pt` | `grpo_policy.pt` | GRPO: several samples per prompt, with each one's advantage measured against its group. No value head; the KL term is part of the loss. |
-| `08_evaluate.py` | `config/eval_config.json` | all of the above | `eval_results.json` | Runs SFT, PPO and GRPO on the same held-out prompts. Reports reward-model score, required-word coverage, end-of-text rate, length and distinct-1/2, then prints samples side by side. |
+Each script reads the checkpoint an earlier one wrote; all live in `data/models/`. The settings are in `config/`: `sft_config.json`, `reward_config.json`, `ppo_config.json`, `grpo_config.json` and `eval_config.json`, in script order.
 
-All checkpoints live in `data/models/`. Each JSON config explains its defaults in a `_notes` key; they are sized for the 270M model on one large GPU. Every script accepts:
+| Script | Reads | Writes |
+|---|---|---|
+| `04_sft.py` | `best_model_params.pt` | `sft_model.pt` |
+| `05_reward_model.py` | `sft_model.pt` | `reward_model.pt` |
+| `06_ppo.py` | `sft_model.pt`, `reward_model.pt` | `ppo_policy.pt` |
+| `07_grpo.py` | `sft_model.pt`, `reward_model.pt` | `grpo_policy.pt` |
+| `08_evaluate.py` | all of the above | `eval_results.json` |
+
+What each stage does:
+
+- **`04_sft.py`, supervised fine-tuning.** Trains on prompt → story pairs; the loss covers the response tokens only.
+- **`05_reward_model.py`, reward model.** The SFT backbone plus a linear score head on the last real token, trained with a Bradley–Terry (or margin) loss. Each pair sets a record's own story against a damaged version: another record's story, the story cut short, or its sentences shuffled. Prints held-out accuracy for each type.
+- **`06_ppo.py`, PPO.** A value head on detached hidden states, a frozen SFT reference, a per-token KL penalty, GAE and a clipped loss.
+- **`07_grpo.py`, GRPO.** Several samples per prompt, each one's advantage measured against its group. No value head; the KL term is part of the loss.
+- **`08_evaluate.py`, evaluation.** Runs SFT, PPO and GRPO on the same held-out prompts. Reports reward-model score, required-word coverage, end-of-text rate, length and distinct-1/2, then prints samples side by side.
+
+Each JSON config explains its defaults in a `_notes` key; they are sized for the 270M model on one large GPU. Every script accepts:
 
 - `--config` and `--model_config`
 - `--device {auto,cuda,mps,cpu}`; `auto` picks CUDA, then the Apple GPU, then the CPU
 - input and output checkpoint paths
 - `--limit` (number of examples or prompts) and, except evaluation, `--max_steps`, for quick runs
 
-Weights stay in float32, and GPU forward passes use bf16 autocast. Logging goes to W&B when you are logged in, otherwise to `data/models/<stage>_log.jsonl`.
+By default weights stay in float32 and GPU forward passes use bf16 autocast (`"precision"` in each config also offers `bf16_master` and `bf16_pure`). Every stage logs to `data/models/<stage>_log.jsonl`, and also to W&B when you are logged in.
 
 ```bash
 python 04_sft.py
@@ -167,23 +216,96 @@ python 08_evaluate.py
 python 06_ppo.py --max_steps 3 --limit 50
 ```
 
-The baseline model has no KV cache, so every RL step regenerates each sequence one token at a time, and sampling takes most of the step. Measured on an Apple M4 Max with the 270M config and random weights:
+By default (`"use_kv_cache": false`, as in the original code) every RL step regenerates each sequence one token at a time without a cache, and sampling takes most of the step. Measured on an Apple M4 Max with the 270M config and random weights, without the cache:
 
 | Setting | Apple GPU (`mps`) | CPU |
 |---|---|---|
 | 2 prompts, 64 new tokens | ≈2.5 s | ≈6.2 s |
 | 8 prompts, 256 new tokens (the shipped PPO setting) | ≈30 s, about 94% of it sampling | not measured |
 
-On a Mac, use `--device mps` (the `auto` default) at this model size.
+On a Mac, use `--device mps` (the `auto` default) at this model size. Set `"use_kv_cache": true` in `ppo_config.json`, `grpo_config.json` or `eval_config.json` to sample with the KV cache (`block/kv_cache.py`): on the tutorial's `small` model a PPO rollout batch was 2.5× faster on the Apple GPU and 10.7× faster on the CPU (tutorial Chapter 6).
 
-Tests: `python -m pytest -q tests`. This includes an end-to-end CPU run of 04–08 on a tiny random model.
+Tests: `python -m pytest -q tests`. This includes an end-to-end CPU run of 04–08 on a tiny random model. Lint: `ruff check .` (settings in `ruff.toml`).
+
+## Stanford CS336 coverage
+
+[docs/cs336-coverage.md](docs/cs336-coverage.md) maps each lecture and assignment of Stanford CS336, *Language Modeling from Scratch* (Spring 2026), to where this repository covers it (or not yet).
+
+## Tutorial
+
+`tutorial/` is a step-by-step course through this repository in 13 chapters (00–12): foundations of attention, the Gemma 3 architecture, tokenizers and data, pre-training (with three mixed-precision modes), generation, the KV cache, mixture of experts, SFT, the reward model, PPO, GRPO and evaluation. Every command in it runs as written from a fresh clone; you do not need anything outside the
+repository.
+
+**Start.**
+
+```bash
+git clone <this repository> gemma3-ppo-rlhf && cd gemma3-ppo-rlhf
+uv venv --python 3.12
+uv pip install -r requirements-dev.txt
+```
+
+Then open [`tutorial/00-start-here.md`](tutorial/00-start-here.md) and follow the chapters in order.
+Run every command from the repository root; the tutorial calls `.venv/bin/python` directly, so no
+activation is needed.
+
+**One chain, three sizes.** The chapters form one chain: you pre-train your own model, then fine-tune it,
+train a reward model on it, align it with PPO and GRPO and evaluate it. Each stage reads the files the
+previous stage wrote under `runs/tutorial/<size>/` (git-ignored; `data/models/` is never touched):
+
+```
+pretrain/best_model_params.pt -> sft/sft_model.pt -> reward_model/reward_model.pt
+                              -> ppo/ppo_policy.pt, grpo/grpo_policy.pt -> eval/eval_results.json
+```
+
+The model and every stage's settings come from a size preset in `config/sizes/` (see
+[`config/README.md`](config/README.md)): `tiny` (a 2-layer model; the whole chain in a few minutes, even
+on a CPU), `small` (the default: a 6-layer, 256-wide Gemma 3; pre-training takes about 30 minutes on an
+Apple M4 Max GPU) and `full` (the real 270M model with the shipped settings). Chapters set
+`SIZE=${SIZE:-small}`; export `SIZE=tiny` before you start to go through everything quickly.
+
+The pre-training script takes the preset's files as flags (without flags it behaves exactly as before):
+
+```bash
+.venv/bin/python 02_pre_training.py --training_config config/sizes/small/training_config.json \
+    --model_config config/sizes/small/model_config.json --out_dir runs/tutorial/small/pretrain
+```
+
+Flags: `--training_config`, `--model_config`, `--out_dir` (where `best_model_params.pt`,
+`training_state.pt` and `train_log.jsonl` go), `--data_dir` (where the `.bin` files are read) and
+`--device {auto,cuda,mps,cpu}`. Scripts 04–08 already take `--config`, `--model_config` and their
+checkpoint paths.
+
+**Skipped a chapter?** `tutorial/code/rebuild.py` replays the earlier stages with the same commands the
+chapters show, and skips any stage that has finished (a stopped pre-training run is resumed; a stopped PPO or GRPO run is run again):
+
+```bash
+.venv/bin/python tutorial/code/rebuild.py --size small --upto sft      # pre-training, then SFT
+.venv/bin/python tutorial/code/rebuild.py --size tiny --print          # just print every command
+```
+
+**Checking the tutorial.** `tutorial/check_tutorial.py` extracts the fenced `bash` blocks of every
+chapter and runs them in order, one bash session per chapter (`set -euo pipefail`, a time limit per
+block, logs under `runs/tutorial/check/`), and stops at the first failure with the block and its output.
+A block preceded by `<!-- skip-check: <reason> -->` on the line above its fence is not run (for commands
+that need a large GPU or run for hours). `--size` (default `tiny`, or any preset folder in `config/sizes/`) is exported as `SIZE`.
+
+```bash
+.venv/bin/python tutorial/check_tutorial.py --list                 # blocks and skip markers, runs nothing
+.venv/bin/python tutorial/check_tutorial.py --chapters 05 07        # some chapters (file-name prefixes)
+.venv/bin/python tutorial/check_tutorial.py --fresh                 # in a fresh copy with a fresh .venv
+.venv/bin/python tutorial/check_tutorial.py --repeat --device cpu   # the chain twice: same numbers?
+.venv/bin/python tutorial/check_tutorial.py --fresh --download    # as on a new machine: downloads the data too
+```
+
+`--fresh` copies the tracked and untracked-but-not-ignored files to a temporary folder, creates a new
+`.venv` there with uv, and links `data/processed_datasets/*.bin` and `data/instruct/` from this copy when
+present (a reader downloads them in the data chapter instead); `--download` skips the links and downloads everything, with an empty Hugging Face cache.
 
 ## Requirements
 
-- PyTorch 2.0+
-- CUDA-capable GPU (recommended)
-- Python 3.12+
-- Dependencies: datasets, tiktoken, wandb, numpy, tqdm
+- Python 3.12+, PyTorch 2.0+
+- `requirements.txt`: every script's runtime dependencies (torch, tiktoken, numpy, tqdm, datasets, transformers, tokenizers, wandb, tensorboard, matplotlib); `requirements-dev.txt` adds pytest and ruff (what CI installs)
+- Tested on macOS with an Apple GPU (`mps`) and on the CPU; the tutorial also gives commands for Linux with NVIDIA GPUs (DGX GB10, RTX 4090)
 
 ## Performance
 

@@ -14,13 +14,17 @@
   "max_len": 384,
   "batch_size": 16,
   "epochs": 1,
-  "learning_rate": 3e-5,
-  "min_lr": 3e-6,
+  "learning_rate": 3e-05,
+  "min_lr": 3e-06,
   "warmup_steps": 50,
   "weight_decay": 0.01,
   "grad_clip": 1.0,
   "eval_interval": 250,
   "seed": 1234,
   "logger": "auto",
-  "log_path": "data/models/sft_log.jsonl"
+  "log_path": "data/models/sft_log.jsonl",
+  "curriculum": null,
+  "eval_generate_n": 0,
+  "eval_max_new_tokens": 128,
+  "precision": "autocast"
 }

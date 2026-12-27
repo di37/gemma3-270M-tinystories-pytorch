@@ -1,0 +1,4 @@
+# Everything in requirements.txt plus the test and lint tools (what CI installs).
+-r requirements.txt
+pytest>=7.4.0
+ruff>=0.5.0

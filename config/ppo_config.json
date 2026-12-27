@@ -3,7 +3,7 @@
     "PPO (06_ppo.py): policy = SFT model + value head on detached hidden states; reference = frozen SFT model; reward = RM score minus kl_coef * (log pi - log pi_ref) per token.",
     "Prompts: num_prompts records after the SFT and RM slices (prompt_skip 40,000), cycled in order with wrap-around.",
     "batch_size 8 prompts per step, max_new_tokens 256 (90th percentile of story length is ~250 GPT-2 tokens; longer stories are cut and get no end-of-text).",
-    "No KV cache in the baseline model, so generation re-runs the whole sequence per token: rollouts dominate step time.",
+    "use_kv_cache false (the default, as in the original code) re-runs the whole sequence per new token, so rollouts dominate step time; true samples with the KV cache (block/kv_cache.py, tutorial Chapter 6), same tokens up to float rounding and several times faster.",
     "learning_rate 2e-6 for the language model (RL fine-tuning needs tiny steps); value_lr 1e-4 for the freshly initialised value head, which only fits a linear probe on detached features.",
     "kl_coef 0.05 keeps the policy near the SFT model; gamma 1.0 (episodic, reward at the end), lam 0.95; clip_eps 0.2; ppo_epochs 2 passes per rollout batch.",
     "save_every: write data/models/ppo_policy.pt every N steps and at the end."
@@ -16,8 +16,8 @@
   "max_new_tokens": 256,
   "temperature": 1.0,
   "top_k": 50,
-  "learning_rate": 2e-6,
-  "value_lr": 1e-4,
+  "learning_rate": 2e-06,
+  "value_lr": 0.0001,
   "kl_coef": 0.05,
   "gamma": 1.0,
   "lam": 0.95,
@@ -29,5 +29,9 @@
   "save_every": 50,
   "seed": 1234,
   "logger": "auto",
-  "log_path": "data/models/ppo_log.jsonl"
+  "log_path": "data/models/ppo_log.jsonl",
+  "entropy_coef": 0.0,
+  "top_p": null,
+  "use_kv_cache": false,
+  "precision": "autocast"
 }

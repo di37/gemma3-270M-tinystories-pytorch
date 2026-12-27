@@ -4,11 +4,19 @@ This module handles tokenization and data preprocessing for the Gemma3 270M mode
 
 ## Components
 
+### `preparer.py`
+`TinyStoriesPreparer` runs the whole data preparation of `01_data_preparation.py`:
+1. `is_prepared()`: if both `data/processed_datasets/train.bin` and `validation.bin` exist, stop (no download)
+2. `download()`: load `roneneldan/TinyStories` with Hugging Face `datasets`
+3. `tokenize()`: `Dataset.map` with the processor (GPT-2 by default), 8 processes
+4. `write_split()`: concatenate every story's ids into one `uint16` memmap file per split
+
 ### `process.py`
 Contains tokenization functions for converting text to token IDs.
 
 ### `__init__.py`
-Module initialization that exports tokenization functions:
+Module initialization that exports:
+- `TinyStoriesPreparer`: the preparation pipeline
 - `processor_gemma3_tokenizer`: Gemma3 model tokenizer
 - `processor_gpt2_tokenizer`: GPT-2 tokenizer (default)
 
@@ -102,18 +110,13 @@ The project uses GPT-2 tokenizer instead of Gemma3's native tokenizer for severa
 
 ## Integration with Data Pipeline
 
-The tokenizers are used in `01_data_preparation.py`:
+The tokenizers are used by `TinyStoriesPreparer.tokenize` (called by `01_data_preparation.py`):
 
 ```python
-from data_processor import processor_gpt2_tokenizer
+from data_processor import TinyStoriesPreparer, processor_gpt2_tokenizer
 
-# Tokenize dataset
-tokenized = ds.map(
-    processor_gpt2_tokenizer,
-    remove_columns=['text'],
-    desc="tokenizing the splits",
-    num_proc=8,  # Parallel processing
-)
+# Tokenize both splits with 8 processes and write data/processed_datasets/{train,validation}.bin
+TinyStoriesPreparer(processor=processor_gpt2_tokenizer, num_proc=8).prepare()
 ```
 
 ## Performance Considerations
@@ -137,12 +140,11 @@ To switch from GPT-2 to Gemma3 tokenizer:
 1. Update `01_data_preparation.py`:
 ```python
 # Change from:
-from data_processor import processor_gpt2_tokenizer
-tokenized = ds.map(processor_gpt2_tokenizer, ...)
+TinyStoriesPreparer().prepare()
 
-# To:
+# To (note: a 262K vocabulary no longer fits the uint16 .bin format):
 from data_processor import processor_gemma3_tokenizer
-tokenized = ds.map(processor_gemma3_tokenizer, ...)
+TinyStoriesPreparer(processor=processor_gemma3_tokenizer).prepare()
 ```
 
 2. Update model configuration:

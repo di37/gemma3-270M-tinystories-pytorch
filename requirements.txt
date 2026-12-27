@@ -1,5 +1,14 @@
+# Runtime dependencies of every script (01-08, sample.py, evaluate_checkpoint.py, visualize_attention.py).
+# Tests and lint add requirements-dev.txt. For a CPU-only machine (or CI), install torch first from
+# https://download.pytorch.org/whl/cpu to skip the CUDA wheels.
 torch>=2.0.0
 tiktoken>=0.4.0
 numpy>=1.21.0
 tqdm>=4.64.0
 huggingface_hub>=0.20.0
+datasets>=2.14.0          # 01: TinyStories download
+transformers>=4.50.0      # 01: optional Gemma 3 tokenizer (data_processor/process.py)
+tokenizers>=0.15.0        # fast tokenizer backend used by transformers
+wandb>=0.16.0             # optional logger backend (used only when logged in)
+tensorboard>=2.14.0       # logger "tensorboard" and visualize_attention.py --logger tensorboard
+matplotlib>=3.7.0         # visualize_attention.py heatmaps

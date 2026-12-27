@@ -8,22 +8,22 @@ import torch.nn.functional as F
 from alignment_fixtures import EOS, tiny_model
 
 
-def test_final_hidden_reproduces_the_model_logits():
-    from alignment.hidden import final_hidden
+def test_hidden_states_reproduce_the_model_logits():
     model = tiny_model()
     x = torch.randint(0, 50257, (2, 40))       # longer than the sliding window (32)
     with torch.no_grad():
         logits, _ = model(x)
-        h = final_hidden(model, x)
+        h = model.hidden_states(x)
         again = model.out_head(h.to(model.cfg["dtype"]))
     assert h.shape == (2, 40, 64)
     assert torch.allclose(again, logits, atol=1e-6)
+    assert torch.equal(model.logits(h), logits)
 
 
 # ---------- reward model ----------
 
 def test_pool_last_picks_the_last_real_token():
-    from alignment.reward_model import pool_last
+    from alignment.models.reward_model import pool_last
     hidden = torch.arange(2 * 5 * 3, dtype=torch.float32).reshape(2, 5, 3)
     mask = torch.tensor([[1, 1, 1, 0, 0], [1, 1, 1, 1, 1]])
     pooled = pool_last(hidden, mask)
@@ -31,7 +31,7 @@ def test_pool_last_picks_the_last_real_token():
 
 
 def test_reward_score_ignores_right_padding_even_though_pad_equals_eos():
-    from alignment.reward_model import RewardModel
+    from alignment.models.reward_model import RewardModel
     rm = RewardModel(tiny_model()).eval()
     seq = [11, 12, 13, EOS]                     # a real end-of-text as the last real token
     alone = torch.tensor([seq])
@@ -45,7 +45,7 @@ def test_reward_score_ignores_right_padding_even_though_pad_equals_eos():
 
 
 def test_bradley_terry_loss_value():
-    from alignment.reward_model import bradley_terry_loss
+    from alignment.models.reward_model import bradley_terry_loss
     loss = bradley_terry_loss(torch.tensor([2.0, 0.0]), torch.tensor([0.0, 0.0]))
     expected = (math.log(1 + math.exp(-2.0)) + math.log(2.0)) / 2
     assert loss.item() == pytest.approx(expected, rel=1e-6)
@@ -54,7 +54,7 @@ def test_bradley_terry_loss_value():
 # ---------- policy with value head ----------
 
 def test_value_head_gradient_does_not_reach_the_language_model():
-    from alignment.ppo import PolicyWithValue
+    from alignment.models.policy import PolicyWithValue
     policy = PolicyWithValue(tiny_model())
     x = torch.randint(0, 50257, (2, 12))
     logits, values = policy(x)
@@ -65,7 +65,7 @@ def test_value_head_gradient_does_not_reach_the_language_model():
 
 
 def test_policy_logits_match_the_plain_model():
-    from alignment.ppo import PolicyWithValue
+    from alignment.models.policy import PolicyWithValue
     lm = tiny_model()
     policy = PolicyWithValue(lm)
     x = torch.randint(0, 50257, (1, 9))
@@ -76,7 +76,7 @@ def test_policy_logits_match_the_plain_model():
 # ---------- log-probs ----------
 
 def test_token_logprobs_are_fp32_even_from_bf16_logits():
-    from alignment.rollout import token_logprobs
+    from alignment.rl.rollout import token_logprobs
     torch.manual_seed(0)
     logits = (torch.randn(2, 6, 50257) * 3).to(torch.bfloat16)
     ids = torch.randint(0, 50257, (2, 6))
