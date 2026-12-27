@@ -12,33 +12,20 @@ import sys
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
-from tutorial_lib import check_size, config_file
-
-import argparse
+from tutorial_lib import config_file, meta_model, size_parser
 
 import torch
 
-from architecture import Gemma3Model, load_model_config
+from architecture import load_model_config
 
-DEFAULT_SIZE = "full"                 # the shipped 270M shape, as before --size existed
+DEFAULT_SIZE = "full"                 # the shipped 270M shape, whatever $SIZE says
 
-
-def parse_size() -> str:
-    """Reads ``--size`` from the command line.
-
-    Returns:
-        The size preset (default ``full``).
-    """
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--size", type=check_size, default=DEFAULT_SIZE, help="size preset (default: full)")
-    return parser.parse_args().size
 
 
 def main() -> None:
     """Prints, per length, whether the two masks are equal and how many extra pairs the local one blocks."""
-    size = parse_size()
-    with torch.device("meta"):
-        model = Gemma3Model(load_model_config(config_file(size, "model_config"), dtype=torch.float32))
+    size = size_parser(__doc__.splitlines()[0], device=False, default=DEFAULT_SIZE).parse_args().size
+    model = meta_model(load_model_config(config_file(size, "model_config")))
     print(f"preset {size}: sliding_window {model.cfg['sliding_window']}")
     for seq_len in (128, 512, 640):
         g, local = model._create_masks(seq_len, "cpu")

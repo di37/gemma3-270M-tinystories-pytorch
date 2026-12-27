@@ -18,25 +18,23 @@ from tutorial_lib import config_file, pick_device, require, size_parser, stage_o
 import tiktoken
 import torch
 
-from architecture import Gemma3Model, load_model_config
+from alignment.models.checkpoints import load_pretrained
 
 PROMPT = "Once upon a time there was a pumpkin. It was"
 
 
-def next_token_probs(state: dict, model_config: dict, dtype: torch.dtype, ids: torch.Tensor) -> torch.Tensor:
-    """The next-token distribution of the weights stored in ``dtype``.
+def next_token_probs(size: str, dtype: torch.dtype, ids: torch.Tensor) -> torch.Tensor:
+    """The next-token distribution of the pre-trained weights stored in ``dtype``.
 
     Args:
-        state: The pre-trained state dict.
-        model_config: The model shape.
-        dtype: Storage dtype of the weights.
+        size: The preset whose pre-trained model to load.
+        dtype: Storage dtype of the weights (``load_state_dict`` casts the saved ones into it).
         ids: ``(1, T)`` prompt ids on the target device.
 
     Returns:
         ``(vocab,)`` float32 probabilities.
     """
-    model = Gemma3Model({**model_config, "dtype": dtype})
-    model.load_state_dict(state)
+    model, _ = load_pretrained(require(stage_output(size, "pretrain")), config_file(size, "model_config"), dtype)
     model = model.to(ids.device).eval()
     with torch.no_grad():
         return torch.softmax(model(ids)[0][0, -1].float(), -1)
@@ -47,11 +45,9 @@ def main() -> None:
     args = size_parser(__doc__.splitlines()[0]).parse_args()
     device = pick_device(args.device)
     enc = tiktoken.get_encoding("gpt2")
-    state = torch.load(require(stage_output(args.size, "pretrain")), map_location=device)
-    model_config = load_model_config(config_file(args.size, "model_config"))
     x = torch.tensor([enc.encode_ordinary(PROMPT)], device=device)
-    p32 = next_token_probs(state, model_config, torch.float32, x)
-    p16 = next_token_probs(state, model_config, torch.bfloat16, x)
+    p32 = next_token_probs(args.size, torch.float32, x)
+    p16 = next_token_probs(args.size, torch.bfloat16, x)
     for name, p in (("fp32 weights", p32), ("bf16 weights", p16)):
         top = torch.topk(p, 5)
         print(f"{name}: top-5 " + ", ".join(f"{enc.decode([i])!r} {v:.3f}"

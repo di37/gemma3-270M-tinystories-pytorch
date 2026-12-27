@@ -14,15 +14,12 @@ import sys
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
-import tutorial_lib  # noqa: F401  (repository root on sys.path and as the working directory)
+from tutorial_lib import SIZES_DIR, meta_model
 
 import argparse
 
-import torch
+from architecture import load_model_config
 
-from architecture import Gemma3Model, load_model_config
-
-SIZES_DIR = Path("config/sizes")
 VOCAB_TABLES = ("tok_emb.weight", "out_head.weight")
 
 
@@ -36,8 +33,7 @@ def counts(model_config: dict, vocab_size: int) -> tuple[int, int]:
     Returns:
         ``(vocabulary-table parameters, all parameters)``.
     """
-    with torch.device("meta"):
-        model = Gemma3Model({**model_config, "vocab_size": vocab_size, "dtype": torch.float32})
+    model = meta_model(model_config, vocab_size=vocab_size)
     params = dict(model.named_parameters())
     return sum(params[name].numel() for name in VOCAB_TABLES), sum(p.numel() for p in params.values())
 

@@ -206,19 +206,63 @@ def write_config_copy(source: str | os.PathLike, target: str | os.PathLike, **ov
     return target
 
 
-def size_parser(description: str, device: bool = True) -> argparse.ArgumentParser:
+def size_parser(description: str, device: bool = True, default: str | None = None) -> argparse.ArgumentParser:
     """An argument parser with the flags most tutorial scripts share: ``--size`` and ``--device``.
 
     Args:
         description: Shown by ``--help``.
         device: Also add ``--device`` (``auto``, ``cuda``, ``mps`` or ``cpu``; default ``auto``).
+        default: A fixed default preset that ignores ``$SIZE``, e.g. ``"full"`` for the scripts that
+            show the shipped 270M shape. ``None`` (the usual case) means ``$SIZE``, else ``small``.
 
     Returns:
         The parser, to add script-specific flags to.
+
+    Raises:
+        SystemExit: If ``default`` (or ``$SIZE``) names no preset folder in ``config/sizes/``.
     """
+    if default is None:
+        size, shown = default_size(), "$SIZE, else small"
+    else:
+        try:
+            size, shown = check_size(default), default
+        except argparse.ArgumentTypeError as error:
+            raise SystemExit(f"[tutorial] default size: {error}") from None
     parser = argparse.ArgumentParser(description=description)
-    parser.add_argument("--size", type=check_size, default=default_size(),
-                        help="size preset in config/sizes/ (default: $SIZE, else small)")
+    parser.add_argument("--size", type=check_size, default=size,
+                        help=f"size preset in config/sizes/ (default: {shown})")
     if device:
         parser.add_argument("--device", choices=("auto", "cuda", "mps", "cpu"), default="auto")
     return parser
+
+
+def meta_model(model_config: dict, **changes: object):
+    """Builds a model on PyTorch's ``meta`` device: every tensor has its shape but no memory or values.
+
+    So even the full 270M shape builds instantly, which is all a script needs to count parameters or
+    read shapes.
+
+    Args:
+        model_config: Model shape, as ``load_model_config`` returns it.
+        **changes: Config entries to override, e.g. ``n_kv_groups=4`` or ``vocab_size=8192``.
+
+    Returns:
+        The ``Gemma3Model``, with float32 (meta) parameters.
+    """
+    import torch
+    from architecture import Gemma3Model
+    with torch.device("meta"):
+        return Gemma3Model({**model_config, **changes, "dtype": torch.float32})
+
+
+def count_parameters(model_config: dict, **changes: object) -> int:
+    """Counts a model's parameters without allocating any weights (see ``meta_model``).
+
+    Args:
+        model_config: Model shape.
+        **changes: Config entries to override before counting.
+
+    Returns:
+        The number of parameters.
+    """
+    return sum(p.numel() for p in meta_model(model_config, **changes).parameters())

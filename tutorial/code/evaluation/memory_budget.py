@@ -23,12 +23,9 @@ import sys
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
-from tutorial_lib import config_file, size_parser
-
-import torch
+from tutorial_lib import config_file, count_parameters, size_parser
 
 from alignment.cli import parse_stage_args
-from alignment.models.checkpoints import build_lm
 from alignment.rl.setup import load_prompts
 from block.kv_cache import kv_cache_bytes
 from core.config import load_json_config, load_model_config
@@ -36,20 +33,6 @@ from core.precision import BYTES_PER_PARAMETER
 
 GB = 1e9
 BF16, FP32 = 2, 4
-
-
-def count_parameters(model_config: dict) -> int:
-    """Parameters of the language model, counted without allocating any weights.
-
-    Args:
-        model_config: Model shape.
-
-    Returns:
-        The number of parameters.
-    """
-    with torch.device("meta"):
-        model = build_lm(model_config)
-    return sum(p.numel() for p in model.parameters())
 
 
 def rl_rows(stage: str, cfg: dict) -> int:
