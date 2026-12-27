@@ -16,32 +16,15 @@ import sys
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
-import tutorial_lib  # noqa: F401  (repository root on sys.path and as the working directory)
+from tutorial_lib import SIZES_DIR, count_parameters
 
 import math
 
-import torch
-
-from architecture import Gemma3Model, load_model_config
+from architecture import load_model_config
 from core.config import TrainingConfig
 from core.precision import BYTES_PER_PARAMETER, DEFAULT_PRECISION
 
-SIZES_DIR = Path("config/sizes")
 TRAIN_TOKENS = 473_992_236          # tokens in train.bin (data chapter)
-
-
-def count_parameters(model_config: dict) -> int:
-    """Builds the model on the ``meta`` device and counts its parameters.
-
-    Args:
-        model_config: A preset's model shape.
-
-    Returns:
-        The number of parameters.
-    """
-    with torch.device("meta"):     # no memory is allocated, only shapes
-        model = Gemma3Model({**model_config, "dtype": torch.float32})
-    return sum(p.numel() for p in model.parameters())
 
 
 def preset_line(folder: Path) -> str:

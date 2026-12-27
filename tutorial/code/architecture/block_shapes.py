@@ -11,32 +11,18 @@ import sys
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
-from tutorial_lib import check_size, config_file
+from tutorial_lib import config_file, meta_model, size_parser
 
-import argparse
+from architecture import load_model_config
 
-import torch
+DEFAULT_SIZE = "full"                 # the shipped 270M shape, whatever $SIZE says
 
-from architecture import Gemma3Model, load_model_config
-
-DEFAULT_SIZE = "full"                 # the shipped 270M shape, as before --size existed
-
-
-def parse_size() -> str:
-    """Reads ``--size`` from the command line.
-
-    Returns:
-        The size preset (default ``full``).
-    """
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--size", type=check_size, default=DEFAULT_SIZE, help="size preset (default: full)")
-    return parser.parse_args().size
 
 
 def main() -> None:
     """Builds the preset on the ``meta`` device and lists block 0's parameters."""
-    with torch.device("meta"):
-        model = Gemma3Model(load_model_config(config_file(parse_size(), "model_config"), dtype=torch.float32))
+    size = size_parser(__doc__.splitlines()[0], device=False, default=DEFAULT_SIZE).parse_args().size
+    model = meta_model(load_model_config(config_file(size, "model_config")))
     for name, p in model.blocks[0].named_parameters():
         print(f"{name:36s} {tuple(p.shape)}")
 

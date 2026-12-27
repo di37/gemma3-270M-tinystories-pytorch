@@ -17,19 +17,16 @@ import sys
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
-import tutorial_lib  # noqa: F401  (repository root on sys.path and as the working directory)
+from tutorial_lib import SIZES_DIR, count_parameters
 
 import argparse
 import json
 import re
 import shutil
 
-import torch
-
-from architecture import Gemma3Model, load_model_config
+from architecture import load_model_config
 from core.config import TrainingConfig
 
-SIZES_DIR = Path("config/sizes")
 GLOBAL_EVERY = 6                     # Gemma 3: five sliding-window layers, then one global layer
 NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 
@@ -126,9 +123,7 @@ def check(target: Path) -> int:
     if len(model_config["layer_types"]) != model_config["n_layers"]:
         raise SystemExit(f"[preset] layer_types has {len(model_config['layer_types'])} entries for "
                          f"{model_config['n_layers']} layers")
-    with torch.device("meta"):
-        model = Gemma3Model({**model_config, "dtype": torch.float32})
-    return sum(p.numel() for p in model.parameters())
+    return count_parameters(model_config)
 
 
 def main() -> None:
