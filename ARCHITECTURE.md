@@ -16,7 +16,8 @@ moe/             mixture-of-experts variant of the model (tutorial Chapter 7; us
 analysis/        checkpoint loading, sampling, perplexity, attention maps (sample.py, evaluate_checkpoint.py,
                  visualize_attention.py)
 tests/           unit tests and an end-to-end CPU run of 04-08
-tutorial/        the chapters; code/ holds their scripts and rebuild.py, check_tutorial.py runs them
+tutorial/        the chapters; code/ holds their scripts and rebuild.py, check_tutorial.py runs them,
+                 check_quotes.py checks that the code they quote still matches the code
 book/            builds the tutorial into one Typst PDF
 docs/            the Stanford CS336 coverage map
 ```

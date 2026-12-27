@@ -107,7 +107,8 @@ gemma3-270m/
 ├── tests/                      # pytest suite
 ├── tutorial/                   # The step-by-step tutorial (NN-*.md chapters)
 │   ├── code/                   # Every script the chapters run, by topic, plus rebuild.py
-│   └── check_tutorial.py       # Runs the chapters' commands and stops at the first failure
+│   ├── check_tutorial.py       # Runs the chapters' commands and stops at the first failure
+│   └── check_quotes.py         # Fails when a code block in a chapter no longer matches the code
 ├── book/                       # Builds the tutorial into one Typst PDF (book/README.md)
 ├── docs/cs336-coverage.md      # Stanford CS336 lectures and where this repo covers them
 ├── .github/workflows/ci.yml    # Tests and lint on every push
@@ -300,6 +301,17 @@ that need a large GPU or run for hours). `--size` (default `tiny`, or any preset
 `--fresh` copies the tracked and untracked-but-not-ignored files to a temporary folder, creates a new
 `.venv` there with uv, and links `data/processed_datasets/*.bin` and `data/instruct/` from this copy when
 present (a reader downloads them in the data chapter instead); `--download` skips the links and downloads everything, with an empty Hugging Face cache.
+
+**Checking the quoted code.** The chapters explain the code by quoting it in fenced `python` blocks.
+`tutorial/check_quotes.py` fails when a block no longer matches the file it was taken from, so a change
+to the code cannot leave a stale quote in a chapter. It compares code only: comments, spacing, line
+wrapping and the type hints of a `def` line may differ, and a quote may leave lines out. It also runs
+as a test (`tests/test_check_quotes.py`), so CI checks every push. A block that is a sketch and not a
+quote takes the same `<!-- skip-check: <reason> -->` marker.
+
+```bash
+.venv/bin/python tutorial/check_quotes.py
+```
 
 ## Requirements
 
